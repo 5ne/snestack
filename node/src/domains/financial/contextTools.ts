@@ -2,7 +2,7 @@ import * as fs from "fs";
 import { getConfig } from "../../core/config";
 import { Db } from "../../core/db";
 import { getLogger } from "../../core/logger";
-import { isFinnhubFundamentalsFresh } from "../../core/runCheck";
+import { isFinnhubFundamentalsFresh, isQuoteFresh } from "../../core/runCheck";
 import type { ContextToolMap } from "../../core/contextTools";
 import { QuoteAgent } from "./agents/quoteAgent";
 import { EquityAgent } from "./agents/equityAgent";
@@ -23,9 +23,9 @@ const logger = getLogger("financial/contextTools");
  * nothing, and the fallback is logged so a persistently-triggering one is
  * visible rather than silently eating the cost savings this exists for.
  */
-const QUOTE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 const MORNINGSTAR_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
+export { isQuoteFresh };
 export { gateFacts } from "./gate";
 
 /**
@@ -45,7 +45,8 @@ export const contextTools: ContextToolMap = {
     const config = getConfig();
     const db = await Db.open(config.getDatabaseUrl());
     try {
-      const quoteRow = await db.getQuoteIfFresh(ticker, QUOTE_MAX_AGE_MS);
+      const latestQuote = await db.getLatestQuote(ticker);
+      const quoteRow = latestQuote && isQuoteFresh(latestQuote.fetched_at) ? latestQuote : undefined;
       const latestFund = quoteRow ? await db.getLatestFundamentals(ticker, "finnhub") : undefined;
       const fundRow = latestFund && isFinnhubFundamentalsFresh(latestFund.fetched_at) ? latestFund : undefined;
       if (quoteRow && fundRow) {

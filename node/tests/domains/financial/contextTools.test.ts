@@ -16,7 +16,7 @@ jest.mock("../../../src/domains/financial/agents/equityAgent", () => ({
 }));
 
 // Imported after the mocks above so contextTools.ts picks up the mocked agent classes.
-import { contextTools } from "../../../src/domains/financial/contextTools";
+import { contextTools, isQuoteFresh } from "../../../src/domains/financial/contextTools";
 import { QuoteAgent } from "../../../src/domains/financial/agents/quoteAgent";
 import { EquityAgent } from "../../../src/domains/financial/agents/equityAgent";
 
@@ -91,10 +91,10 @@ describe("financial contextTools (cache-read behavior)", () => {
       expect(result).toMatchObject({ ticker: "NVDA", price: 905, rsi: 55, peRatio: 65.2 });
     });
 
-    it("falls back to a live fetch when the quote row is stale", async () => {
+    it("falls back to a live fetch when the quote row is stale (>48h trading)", async () => {
       const db = shared;
       await db.addTicker("NVDA", "NVIDIA", "PUBLIC");
-      const stale = new Date(Date.now() - 3 * DAY_MS).toISOString();
+      const stale = new Date(Date.now() - 10 * DAY_MS).toISOString();
       await db.addQuote("NVDA", "2020-01-01", 900, 910, 895, 905, 1000, 55, 890, 870, stale);
       await db.addFundamentals({
         ...emptyFundamentalsFields,
@@ -109,6 +109,53 @@ describe("financial contextTools (cache-read behavior)", () => {
 
       expect(QuoteAgent).toHaveBeenCalledTimes(1);
       expect(quoteSafeAnalyze).toHaveBeenCalledWith("NVDA");
+    });
+
+    it("hits the cache on Sunday afternoon and after a 3-day US market holiday weekend without calling QuoteAgent", async () => {
+      // 1) Regular weekend: Fri Dec 4, 2026 13:30 -> Sun Dec 6, 2026 16:00 (>50h wall-clock, ~10.5h trading)
+      const friQuote = new Date(2026, 11, 4, 13, 30, 0);
+      const sunAfternoon = new Date(2026, 11, 6, 16, 0, 0);
+      expect(isQuoteFresh(friQuote.toISOString(), sunAfternoon)).toBe(true);
+
+      // 2) 3-day Labor Day weekend: Fri Sep 4, 2026 13:30 -> Tue Sep 8, 2026 07:00 (~89.5h wall-clock, ~17.5h trading)
+      const friPreHoliday = new Date(2026, 8, 4, 13, 30, 0);
+      const tuePostHoliday = new Date(2026, 8, 8, 7, 0, 0);
+      expect(isQuoteFresh(friPreHoliday.toISOString(), tuePostHoliday)).toBe(true);
+
+      jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+      try {
+        jest.setSystemTime(tuePostHoliday);
+        const db = shared;
+        await db.addTicker("NVDA", "NVIDIA", "PUBLIC");
+        await db.addQuote(
+          "NVDA",
+          "2026-09-04",
+          900,
+          910,
+          895,
+          905,
+          1000,
+          55,
+          890,
+          870,
+          friPreHoliday.toISOString()
+        );
+        await db.addFundamentals({
+          ...emptyFundamentalsFields,
+          ticker: "NVDA",
+          as_of_date: "2026-09-04",
+          source: "finnhub",
+          pe_ratio: 65.2,
+          fetched_at: friPreHoliday.toISOString(),
+        });
+        await db.close();
+
+        const result = await contextTools.quote("nvda");
+        expect(QuoteAgent).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ ticker: "NVDA", price: 905, rsi: 55, peRatio: 65.2 });
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it("falls back to a live fetch when nothing is cached at all", async () => {
