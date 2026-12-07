@@ -6,6 +6,7 @@ import {
   checkCacheStaleness,
   checkStaleDryRuns,
   readStaleDryRunDays,
+  isQuoteFresh,
   isFinnhubFundamentalsFresh,
   elapsedMarketMs,
   type RunExpectation,
@@ -351,6 +352,49 @@ describe("checkCacheStaleness", () => {
     const tuesday = new Date(2026, 8, 8, 7, 0, 0);
     expect(elapsedMarketMs(friday.getTime(), tuesday.getTime())).toBe(17 * 60 * 60 * 1000);
     expect(isFinnhubFundamentalsFresh(friday.toISOString(), tuesday)).toBe(true);
+    expect(isQuoteFresh(friday.toISOString(), tuesday)).toBe(true);
+  });
+
+  it("treats Friday quotes as fresh on Sunday afternoon and after a 3-day holiday weekend, but flags missed weekdays (>48h trading)", () => {
+    // Sun Dec 6, 2026 16:00 after Fri Dec 4, 2026 13:30 intraday refresh (~50.5h wall-clock, ~10.5h trading)
+    const friDec = new Date(2026, 11, 4, 13, 30, 0);
+    const sunDec = new Date(2026, 11, 6, 16, 0, 0);
+    expect(isQuoteFresh(friDec.toISOString(), sunDec)).toBe(true);
+    expect(
+      checkCacheStaleness({
+        now: sunDec,
+        tickers: ["INTU", "MSFT"],
+        getLatestQuoteAge: () => sunDec.getTime() - friDec.getTime(),
+        getLatestFundamentalsAge: (_t, source) =>
+          source === "finnhub" ? sunDec.getTime() - friDec.getTime() : daysAgoMs(1),
+      })
+    ).toEqual([]);
+
+    // Tue Sep 8, 2026 07:00 after 3-day Labor Day weekend (~89.5h wall-clock, ~17.5h trading)
+    const friSep = new Date(2026, 8, 4, 13, 30, 0);
+    const tueSep = new Date(2026, 8, 8, 7, 0, 0);
+    expect(
+      checkCacheStaleness({
+        now: tueSep,
+        tickers: ["INTU", "MSFT"],
+        getLatestQuoteAge: () => tueSep.getTime() - friSep.getTime(),
+        getLatestFundamentalsAge: (_t, source) =>
+          source === "finnhub" ? tueSep.getTime() - friSep.getTime() : daysAgoMs(1),
+      })
+    ).toEqual([]);
+
+    // Missed Thu + Fri weekday refreshes (Wed Oct 28 14:00 -> Mon Nov 2 07:00, >48h trading)
+    const wedOct = new Date(2026, 9, 28, 14, 0, 0);
+    const monNov = new Date(2026, 10, 2, 7, 0, 0);
+    expect(isQuoteFresh(wedOct.toISOString(), monNov)).toBe(false);
+    const staleFindings = checkCacheStaleness({
+      now: monNov,
+      tickers: ["INTU"],
+      getLatestQuoteAge: () => monNov.getTime() - wedOct.getTime(),
+      getLatestFundamentalsAge: () => hoursAgoMs(1),
+    });
+    expect(staleFindings).toHaveLength(1);
+    expect(staleFindings[0].message).toContain("quotes stale (>48h trading) or missing for: INTU");
   });
 });
 

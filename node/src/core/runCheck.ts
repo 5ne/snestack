@@ -382,6 +382,7 @@ export function evaluateRuns(opts: { now: Date; days: number; expectations: RunE
   return [...remaining, ...outageFindings];
 }
 
+export const QUOTE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 export const FINNHUB_FUNDAMENTALS_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
 /** Observed date for a fixed-date US holiday (Sat -> Fri, Sun -> Mon). */
@@ -448,8 +449,9 @@ export function isUsTradingDay(d: Date): boolean {
 
 /**
  * Elapsed milliseconds between `fromMs` and `toMs` counting only US trading days
- * (weekdays excluding US market holidays). Used so Friday's Finnhub fundamentals
- * remain fresh on Monday morning instead of tripping the 48h safety-net window.
+ * (weekdays excluding US market holidays). Used so Friday's quotes and Finnhub
+ * fundamentals remain fresh across weekends and market holidays instead of tripping
+ * the 48h safety-net window.
  */
 export function elapsedMarketMs(fromMs: number, toMs: number): number {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return Infinity;
@@ -466,6 +468,12 @@ export function elapsedMarketMs(fromMs: number, toMs: number): number {
     cursor = chunkEnd;
   }
   return total;
+}
+
+export function isQuoteFresh(fetchedAt: string | null | undefined, now: Date = new Date()): boolean {
+  if (!fetchedAt) return false;
+  const age = elapsedMarketMs(Date.parse(fetchedAt), now.getTime());
+  return Number.isFinite(age) && age <= QUOTE_MAX_AGE_MS;
 }
 
 export function isFinnhubFundamentalsFresh(fetchedAt: string | null | undefined, now: Date = new Date()): boolean {
@@ -490,7 +498,6 @@ export function checkCacheStaleness(opts: {
   const findings: Finding[] = [];
   const date = dayString(opts.now);
   const nowMs = opts.now.getTime();
-  const QUOTE_STALE_MS = 48 * 60 * 60 * 1000;
   const MORNINGSTAR_STALE_MS = 21 * 24 * 60 * 60 * 1000;
 
   const staleTickers = (ageMs: (ticker: string) => number | null, thresholdMs: number): string[] =>
@@ -510,7 +517,14 @@ export function checkCacheStaleness(opts: {
     });
   };
 
-  report("quotes", "48h", staleTickers((t) => opts.getLatestQuoteAge(t), QUOTE_STALE_MS));
+  report(
+    "quotes",
+    "48h trading",
+    staleTickers((t) => {
+      const wallAge = opts.getLatestQuoteAge(t);
+      return wallAge == null ? null : elapsedMarketMs(nowMs - wallAge, nowMs);
+    }, QUOTE_MAX_AGE_MS)
+  );
   report(
     "finnhub fundamentals",
     "48h trading",
