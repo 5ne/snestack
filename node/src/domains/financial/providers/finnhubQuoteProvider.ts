@@ -1,6 +1,12 @@
 import * as https from "https";
 import { APIError } from "../../../core/errors";
-import type { QuoteProvider, QuoteSnapshot, LiveFundamentals } from "./types";
+import type {
+  QuoteProvider,
+  QuoteSnapshot,
+  LiveFundamentals,
+  AnnualMetricPoint,
+  MultiYearFundamentalSeries,
+} from "./types";
 
 interface FinnhubQuote {
   c: number;   // current price
@@ -49,15 +55,143 @@ interface FinnhubMetric {
   epsGrowth5Y?: number | null;
   revenueGrowthTTMYoy?: number | null;
   revenueGrowth5Y?: number | null;
+  roicTTM?: number | null;
+  roicAnnual?: number | null;
+  roeTTM?: number | null;
+  roeAnnual?: number | null;
+  grossMarginTTM?: number | null;
+  grossMarginAnnual?: number | null;
+  operatingMarginTTM?: number | null;
+  operatingMarginAnnual?: number | null;
 }
 
-interface FinnhubMetricResponse {
+interface FinnhubSeriesPoint {
+  period: string;
+  v: number;
+}
+
+interface FinnhubAnnualSeries {
+  roic?: FinnhubSeriesPoint[];
+  roe?: FinnhubSeriesPoint[];
+  fcfMargin?: FinnhubSeriesPoint[];
+  grossMargin?: FinnhubSeriesPoint[];
+  operatingMargin?: FinnhubSeriesPoint[];
+}
+
+export interface FinnhubMetricResponse {
   metric?: FinnhubMetric;
-  series?: { annual?: { fcfMargin?: Array<{ period: string; v: number }> } };
+  series?: { annual?: FinnhubAnnualSeries };
 }
 
 function numOrNull(v: number | null | undefined): number | null {
   return typeof v === "number" && isFinite(v) ? v : null;
+}
+
+function pctOrNull(v: number | null | undefined): number | null {
+  const n = numOrNull(v);
+  return n != null ? n / 100 : null;
+}
+
+const MAX_ANNUAL_SERIES_POINTS = 5;
+
+/**
+ * Extract up to the 5 most recent annual points from a Finnhub `series.annual.*`
+ * array. Finnhub's `series.annual` ratios/margins (e.g. `fcfMargin`, `roic`,
+ * `grossMargin`) are already reported as fractions (e.g. 0.245 for 24.5%);
+ * values with `Math.abs(v) > 2` are defensively normalized by `/ 100`.
+ */
+function extractAnnualSeries(
+  points: FinnhubSeriesPoint[] | undefined
+): AnnualMetricPoint[] | undefined {
+  if (!Array.isArray(points) || points.length === 0) return undefined;
+  const cleaned: AnnualMetricPoint[] = [];
+  for (const pt of points) {
+    if (!pt || typeof pt.period !== "string") continue;
+    const period = pt.period.trim();
+    const raw = numOrNull(pt.v);
+    if (!period || raw == null) continue;
+    const value = Math.abs(raw) > 2 ? raw / 100 : raw;
+    cleaned.push({ period, value });
+  }
+  if (cleaned.length === 0) return undefined;
+  cleaned.sort((a, b) => b.period.localeCompare(a.period));
+  return cleaned.slice(0, MAX_ANNUAL_SERIES_POINTS);
+}
+
+/**
+ * Parse a Finnhub `/stock/metric?metric=all` payload into `LiveFundamentals`.
+ * Exported for unit testing.
+ */
+export function parseFinnhubMetricResponse(
+  parsed: FinnhubMetricResponse
+): LiveFundamentals | null {
+  const m = parsed.metric;
+  if (!m) return null;
+
+  const { fcfYield, fcfPositive, fcfMargin } = deriveFcf(m, parsed.series);
+
+  const peRatio = numOrNull(
+    m.peTTM ?? m.peBasicExclExtraTTM ?? m.peExclExtraTTM ?? m.peNormalizedAnnual
+  );
+  const pbRatio = numOrNull(m.pbQuarterly ?? m.pbAnnual);
+  // Taken as-is (no /100 normalization) on the assumption Finnhub reports
+  // this as a plain ratio (e.g. 1.5 meaning 1.5x), matching the convention
+  // detectRedFlags() already assumes (its "High debt" threshold is > 1.5).
+  const debtToEquity = numOrNull(
+    m["totalDebt/totalEquityQuarterly"] ??
+      m["totalDebt/totalEquityAnnual"] ??
+      m["longTermDebt/equityQuarterly"] ??
+      m["longTermDebt/equityAnnual"]
+  );
+
+  // Finnhub reports `metric.*` yields, growth rates, returns, and margins as
+  // percentage points (e.g. 24.5 for 24.5%) — divide by 100 to normalize to
+  // fractions matching EquityData/Morningstar conventions.
+  const dividendYield = pctOrNull(
+    m.currentDividendYieldTTM ?? m.dividendYieldIndicatedAnnual
+  );
+  const earningsGrowth = pctOrNull(m.epsGrowthTTMYoy ?? m.epsGrowth5Y);
+  const revenueGrowth = pctOrNull(m.revenueGrowthTTMYoy ?? m.revenueGrowth5Y);
+  const roic = pctOrNull(m.roicTTM ?? m.roicAnnual);
+  const roe = pctOrNull(m.roeTTM ?? m.roeAnnual);
+  const grossMargin = pctOrNull(m.grossMarginTTM ?? m.grossMarginAnnual);
+  const operatingMargin = pctOrNull(m.operatingMarginTTM ?? m.operatingMarginAnnual);
+  const revenueGrowth5Y = pctOrNull(m.revenueGrowth5Y);
+  const epsGrowth5Y = pctOrNull(m.epsGrowth5Y);
+
+  const annual = parsed.series?.annual;
+  const seriesObj: MultiYearFundamentalSeries = {};
+  const roicSeries = extractAnnualSeries(annual?.roic);
+  if (roicSeries) seriesObj.roic = roicSeries;
+  const roeSeries = extractAnnualSeries(annual?.roe);
+  if (roeSeries) seriesObj.roe = roeSeries;
+  const fcfMarginSeries = extractAnnualSeries(annual?.fcfMargin);
+  if (fcfMarginSeries) seriesObj.fcfMargin = fcfMarginSeries;
+  const grossMarginSeries = extractAnnualSeries(annual?.grossMargin);
+  if (grossMarginSeries) seriesObj.grossMargin = grossMarginSeries;
+  const operatingMarginSeries = extractAnnualSeries(annual?.operatingMargin);
+  if (operatingMarginSeries) seriesObj.operatingMargin = operatingMarginSeries;
+
+  const series = Object.keys(seriesObj).length > 0 ? seriesObj : null;
+
+  return {
+    peRatio,
+    pbRatio,
+    debtToEquity,
+    fcfYield,
+    fcfMargin,
+    fcfPositive,
+    dividendYield,
+    earningsGrowth,
+    revenueGrowth,
+    roic,
+    roe,
+    grossMargin,
+    operatingMargin,
+    revenueGrowth5Y,
+    epsGrowth5Y,
+    series,
+  };
 }
 
 /**
@@ -179,56 +313,7 @@ export class FinnhubQuoteProvider implements QuoteProvider {
           res.on("end", () => {
             try {
               const parsed = JSON.parse(data) as FinnhubMetricResponse;
-              const m = parsed.metric;
-              if (!m) {
-                resolve(null);
-                return;
-              }
-              const { fcfYield, fcfPositive, fcfMargin } = deriveFcf(m, parsed.series);
-
-              const peRatio = numOrNull(
-                m.peTTM ?? m.peBasicExclExtraTTM ?? m.peExclExtraTTM ?? m.peNormalizedAnnual
-              );
-              const pbRatio = numOrNull(m.pbQuarterly ?? m.pbAnnual);
-              // Taken as-is (no /100 normalization) on the assumption Finnhub reports
-              // this as a plain ratio (e.g. 1.5 meaning 1.5x), matching the convention
-              // detectRedFlags() already assumes (its "High debt" threshold is > 1.5).
-              // Also unverified live — if flagged debt levels look off by ~100x once
-              // this runs for real, this field is reporting a percentage instead and
-              // needs a /100 here. Previously this was always null (morningstarParser
-              // never actually parsed it from the PDF), so this is new coverage either way.
-              const debtToEquity = numOrNull(
-                m["totalDebt/totalEquityQuarterly"] ??
-                  m["totalDebt/totalEquityAnnual"] ??
-                  m["longTermDebt/equityQuarterly"] ??
-                  m["longTermDebt/equityAnnual"]
-              );
-
-              // Finnhub reports these as percentage points (e.g. 2.3 for 2.3%),
-              // matching the convention EquityData/Morningstar already use
-              // internally as fractions (0.023) — normalize the same way.
-              const dividendYieldPct = numOrNull(
-                m.currentDividendYieldTTM ?? m.dividendYieldIndicatedAnnual
-              );
-              const dividendYield = dividendYieldPct != null ? dividendYieldPct / 100 : null;
-
-              const earningsGrowthPct = numOrNull(m.epsGrowthTTMYoy ?? m.epsGrowth5Y);
-              const earningsGrowth = earningsGrowthPct != null ? earningsGrowthPct / 100 : null;
-
-              const revenueGrowthPct = numOrNull(m.revenueGrowthTTMYoy ?? m.revenueGrowth5Y);
-              const revenueGrowth = revenueGrowthPct != null ? revenueGrowthPct / 100 : null;
-
-              resolve({
-                peRatio,
-                pbRatio,
-                debtToEquity,
-                fcfYield,
-                fcfMargin,
-                fcfPositive,
-                dividendYield,
-                earningsGrowth,
-                revenueGrowth,
-              });
+              resolve(parseFinnhubMetricResponse(parsed));
             } catch {
               resolve(null);
             }

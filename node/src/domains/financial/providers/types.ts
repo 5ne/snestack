@@ -8,6 +8,23 @@ export interface QuoteSnapshot {
   volume?: number;
 }
 
+export interface AnnualMetricPoint {
+  period: string; // e.g. "2025" or "2025-12-31"
+  value: number;
+}
+
+export interface MultiYearFundamentalSeries {
+  roic?: AnnualMetricPoint[];
+  roe?: AnnualMetricPoint[];
+  fcfMargin?: AnnualMetricPoint[];
+  grossMargin?: AnnualMetricPoint[];
+  operatingMargin?: AnnualMetricPoint[];
+  /** Morningstar actual FCF (up to 3 fiscal years). */
+  fcf?: AnnualMetricPoint[];
+  /** Morningstar forecast FCF (up to 5 fiscal years). */
+  fcfForecast?: AnnualMetricPoint[];
+}
+
 /** Live fundamentals pulled alongside a quote (e.g. Finnhub's Basic Financials). */
 export interface LiveFundamentals {
   peRatio: number | null;
@@ -21,6 +38,20 @@ export interface LiveFundamentals {
   fcfMargin: number | null;
   /** Sign of FCF yield: true = positive FCF, false = negative, null = unknown. */
   fcfPositive: boolean | null;
+  /** Return on invested capital (TTM or annual), as a fraction. */
+  roic?: number | null;
+  /** Return on equity (TTM or annual), as a fraction. */
+  roe?: number | null;
+  /** Gross margin (TTM or annual), as a fraction. */
+  grossMargin?: number | null;
+  /** Operating margin (TTM or annual), as a fraction. */
+  operatingMargin?: number | null;
+  /** 5-year compound annual revenue growth, as a fraction. */
+  revenueGrowth5Y?: number | null;
+  /** 5-year compound annual EPS growth, as a fraction. */
+  epsGrowth5Y?: number | null;
+  /** Multi-year annual fundamental series (up to 5 most recent periods per metric). */
+  series?: MultiYearFundamentalSeries | null;
 }
 
 /**
