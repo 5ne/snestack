@@ -235,4 +235,57 @@ describe("QuoteAgent.analyze persists fundamentals", () => {
 
     expect(db.addFundamentals).not.toHaveBeenCalled();
   });
+
+  it("populates and persists multi-year compounder fields and series JSON on source 'finnhub'", async () => {
+    const series = {
+      roic: [
+        { period: "2025-12-31", value: 0.28 },
+        { period: "2024-12-31", value: 0.25 },
+      ],
+      grossMargin: [{ period: "2025-12-31", value: 0.72 }],
+    };
+    const provider: QuoteProvider = {
+      getQuote: jest.fn().mockResolvedValue({ price: 100, open: 99, high: 101, low: 98, volume: 1000 }),
+      getHistoricalCloses: jest.fn().mockResolvedValue(null),
+      getFundamentals: jest.fn().mockResolvedValue({
+        peRatio: 30,
+        pbRatio: 10,
+        debtToEquity: 0.4,
+        fcfYield: 0.04,
+        fcfMargin: 0.32,
+        fcfPositive: true,
+        dividendYield: 0.005,
+        earningsGrowth: 0.22,
+        revenueGrowth: 0.18,
+        roic: 0.28,
+        roe: 0.41,
+        grossMargin: 0.72,
+        operatingMargin: 0.45,
+        revenueGrowth5Y: 0.24,
+        epsGrowth5Y: 0.29,
+        series,
+      }),
+    };
+    const db = makeDb(undefined);
+
+    const quote = await new QuoteAgent("key", db, provider).analyze("NVDA");
+
+    expect(quote?.roic).toBe(0.28);
+    expect(quote?.roe).toBe(0.41);
+    expect(quote?.grossMargin).toBe(0.72);
+    expect(quote?.operatingMargin).toBe(0.45);
+    expect(quote?.revenueGrowth5Y).toBe(0.24);
+    expect(quote?.epsGrowth5Y).toBe(0.29);
+    expect(quote?.multiYearJson).toBe(JSON.stringify(series));
+
+    const row = (db.addFundamentals as jest.Mock).mock.calls[0][0];
+    expect(row.source).toBe("finnhub");
+    expect(row.roic).toBe(0.28);
+    expect(row.roe).toBe(0.41);
+    expect(row.gross_margin).toBe(0.72);
+    expect(row.operating_margin).toBe(0.45);
+    expect(row.revenue_growth_5y).toBe(0.24);
+    expect(row.eps_growth_5y).toBe(0.29);
+    expect(row.multi_year_json).toBe(JSON.stringify(series));
+  });
 });

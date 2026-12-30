@@ -129,4 +129,33 @@ describe("EquityAgent.analyze persists to db", () => {
     expect(result).toBeNull();
     expect(db.addFundamentals).not.toHaveBeenCalled();
   });
+
+  it("populates and persists Morningstar fcf_series into multi_year_json on source 'morningstar'", async () => {
+    const fcfSeries = {
+      fcf: [
+        { period: "2023", value: 2.7e10 },
+        { period: "2024", value: 4.5e10 },
+        { period: "2025", value: 6.1e10 },
+      ],
+      fcfForecast: [
+        { period: "2026", value: 7.5e10 },
+        { period: "2027", value: 8.8e10 },
+      ],
+    };
+    const provider = makeProvider({
+      pe_ratio: 28.4,
+      fcf: 6.1e10,
+      fcf_fiscal_year: 2025,
+      fcf_series: fcfSeries,
+    });
+    const db = makeDb();
+    const agent = new EquityAgent(undefined, provider, db);
+
+    const equity = await agent.analyze("NVDA");
+
+    expect(equity?.multiYearJson).toBe(JSON.stringify(fcfSeries));
+    const row = (db.addFundamentals as jest.Mock).mock.calls[0][0];
+    expect(row.source).toBe("morningstar");
+    expect(row.multi_year_json).toBe(JSON.stringify(fcfSeries));
+  });
 });
