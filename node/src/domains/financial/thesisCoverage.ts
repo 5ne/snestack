@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import type { ThesisCheckpointOperator } from "../../core/db";
 import { dayString, type Finding } from "../../core/runCheck";
 
 export type ThesisStatus = "covered" | "missing_file" | "empty_thesis";
@@ -145,6 +146,86 @@ export function extractRecordedThesis(markdown: string): string | null {
 export function hasRecordedThesisFile(filePath: string): boolean {
   if (!fs.existsSync(filePath)) return false;
   return extractRecordedThesis(fs.readFileSync(filePath, "utf8")) !== null;
+}
+
+export const SUPPORTED_CHECKPOINT_METRICS = [
+  "fcf_margin",
+  "fcf_yield",
+  "roic",
+  "gross_margin",
+  "revenue_growth",
+  "earnings_growth",
+  "debt_to_equity",
+  "fair_value",
+  "price_to_fair_value",
+  "economic_moat",
+  "capital_allocation",
+] as const;
+
+export type SupportedCheckpointMetric = (typeof SUPPORTED_CHECKPOINT_METRICS)[number];
+
+export interface ParsedThesisCheckpoint {
+  targetDate: string; // YYYY-MM-DD
+  metric: SupportedCheckpointMetric;
+  operator: ThesisCheckpointOperator;
+  targetValue: string;
+  description: string;
+}
+
+const CHECKPOINTS_HEADING_RE = /^##\s+(?:falsifiable\s+)?checkpoints\b.*$/im;
+const CHECKPOINT_BULLET_RE =
+  /^[-*]\s*\[(\d{4}-\d{2}-\d{2})\]\s+([a-z_]+)\s*(>=|<=|==|>|<)\s*([^|\r\n]+?)\s*\|\s*(.+)$/;
+const SUPPORTED_METRIC_SET = new Set<string>(SUPPORTED_CHECKPOINT_METRICS);
+
+/**
+ * Read-only parser for optional `## Checkpoints` / `## Falsifiable checkpoints` bullets in
+ * `<brainRoot>/financial/brain/investing/public/companies/{TICKER}.md`.
+ *
+ * Bullet format:
+ *   `- [YYYY-MM-DD] <metric> <>=|<=|==|>|<> <target> | <description>`
+ *
+ * Never modifies the brain markdown file. Malformed bullets or unsupported metric names are ignored.
+ */
+export function extractThesisCheckpoints(markdown: string): ParsedThesisCheckpoint[] {
+  const withoutComments = markdown.replace(/<!--[\s\S]*?-->/g, "");
+  const headingMatch = CHECKPOINTS_HEADING_RE.exec(withoutComments);
+  if (!headingMatch) return [];
+
+  const afterHeading = withoutComments.slice(headingMatch.index + headingMatch[0].length);
+  const nextHeading = NEXT_SECTION_RE.exec(afterHeading);
+  const sectionBody = nextHeading ? afterHeading.slice(0, nextHeading.index) : afterHeading;
+
+  const parsed: ParsedThesisCheckpoint[] = [];
+  for (const rawLine of sectionBody.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = CHECKPOINT_BULLET_RE.exec(line);
+    if (!match) continue;
+    const [, targetDate, rawMetric, rawOp, rawTarget, rawDesc] = match;
+    const metric = rawMetric.trim().toLowerCase();
+    if (!SUPPORTED_METRIC_SET.has(metric)) continue;
+    if (Number.isNaN(Date.parse(`${targetDate}T00:00:00Z`))) continue;
+
+    const targetValue = rawTarget.trim().replace(/^["']+|["']+$/g, "").trim();
+    const description = rawDesc.trim();
+    if (!targetValue || !description) continue;
+
+    parsed.push({
+      targetDate,
+      metric: metric as SupportedCheckpointMetric,
+      operator: rawOp as ThesisCheckpointOperator,
+      targetValue,
+      description,
+    });
+  }
+  return parsed;
+}
+
+export function readTickerCheckpointsFromBrain(brainRoot: string, rawTicker: string): ParsedThesisCheckpoint[] {
+  if (!brainRoot || !fs.existsSync(brainRoot)) return [];
+  const filePath = companyBrainPath(brainRoot, rawTicker);
+  if (!fs.existsSync(filePath)) return [];
+  return extractThesisCheckpoints(fs.readFileSync(filePath, "utf8"));
 }
 
 export function inspectTickerThesis(brainRoot: string, rawTicker: string): TickerThesisCoverage {

@@ -5,10 +5,12 @@ import {
   buildBuffettResearchAreas,
   companyBrainPath,
   extractRecordedThesis,
+  extractThesisCheckpoints,
   hasRecordedThesisFile,
   inspectTickerThesis,
   evaluateThesisCoverage,
   checkThesisCoverageFindings,
+  readTickerCheckpointsFromBrain,
 } from "../../../src/domains/financial/thesisCoverage";
 
 describe("thesisCoverage", () => {
@@ -176,6 +178,64 @@ describe("thesisCoverage", () => {
         tickers: ["AAPL", "GOOG"],
       });
       expect(findings).toEqual([]);
+    });
+  });
+
+  describe("extractThesisCheckpoints & readTickerCheckpointsFromBrain", () => {
+    it("parses valid ## Checkpoints and ## Falsifiable checkpoints bullets across supported metrics and ignores unsupported/malformed lines", () => {
+      const md = [
+        "---",
+        "ticker: MSFT",
+        "---",
+        "# MSFT",
+        "",
+        "## Your thesis",
+        "> Enterprise cloud & Copilot moat.",
+        "",
+        "## Falsifiable checkpoints",
+        "<!-- example comment that must be ignored: - [2027-01-01] roic >= 0.99 | commented out -->",
+        "- [2027-12-31] fcf_margin >= 0.28 | Cloud pricing power holds after enterprise tier hike",
+        "- [2027-06-30] economic_moat == \"Wide\" | Morningstar maintains Wide moat rating",
+        "* [2028-01-15] debt_to_equity <= 0.75 | Balance sheet remains conservative",
+        "- [2027-12-31] unsupported_metric >= 10 | Ignored unsupported metric",
+        "- [bad-date] roic >= 0.20 | Ignored invalid date",
+        "- Not a checkpoint bullet",
+        "",
+        "## History",
+        "- **2026-10-01** — BUY",
+      ].join("\n");
+
+      const parsed = extractThesisCheckpoints(md);
+      expect(parsed).toEqual([
+        {
+          targetDate: "2027-12-31",
+          metric: "fcf_margin",
+          operator: ">=",
+          targetValue: "0.28",
+          description: "Cloud pricing power holds after enterprise tier hike",
+        },
+        {
+          targetDate: "2027-06-30",
+          metric: "economic_moat",
+          operator: "==",
+          targetValue: "Wide",
+          description: "Morningstar maintains Wide moat rating",
+        },
+        {
+          targetDate: "2028-01-15",
+          metric: "debt_to_equity",
+          operator: "<=",
+          targetValue: "0.75",
+          description: "Balance sheet remains conservative",
+        },
+      ]);
+
+      writeCompanyFile("MSFT", md);
+      const beforeStat = fs.readFileSync(companyBrainPath(brainRoot, "MSFT"), "utf8");
+      expect(readTickerCheckpointsFromBrain(brainRoot, "msft")).toHaveLength(3);
+      // Read-only invariant: brain file content is untouched
+      expect(fs.readFileSync(companyBrainPath(brainRoot, "MSFT"), "utf8")).toBe(beforeStat);
+      expect(readTickerCheckpointsFromBrain(brainRoot, "MISSING")).toEqual([]);
     });
   });
 });
