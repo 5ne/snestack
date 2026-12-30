@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { getLogger } from "../../../core/logger";
+import type { AnnualMetricPoint, MultiYearFundamentalSeries } from "../providers/types";
 
 const logger = getLogger("MorningstarParser");
 
@@ -26,6 +27,8 @@ export interface MorningstarData {
   fcf?: number | null;
   /** Fiscal year the `fcf` figure belongs to (the latest actual year in Morningstar's table). */
   fcf_fiscal_year?: number | null;
+  /** Multi-year FCF series (actuals + forecasts) extracted from Morningstar's FCFF table. */
+  fcf_series?: MultiYearFundamentalSeries;
   fcf_yield?: number | null;
   debt_to_equity?: number | null;
 }
@@ -91,6 +94,85 @@ export function extractFcfFromItems(
       fcf: fcfInUnits * unitMultiplier,
       fiscalYear: yearItem ? parseInt(yearItem.s.trim(), 10) : null,
     };
+  }
+  return null;
+}
+
+/**
+ * Extract all available multi-year FCF figures (columns 0..2 = actual fiscal
+ * years, columns 3..7 = forecast fiscal years) from Morningstar's positioned
+ * "Free Cash Flow To The Firm (USD Mil|Bil|Tril)" row.
+ *
+ * Each cell's right edge (`x + w`) is matched against 4-digit year headers on
+ * the same page (`Math.abs(i.x + i.w - rightEdge) < 5`). If a subset of columns
+ * has matching year headers, remaining columns infer their fiscal year by
+ * column offset from the first matched anchor; if no headers match at all,
+ * fallback period labels (`actual-1..3`, `forecast-1..5`) are used.
+ */
+export function extractMultiYearFcfFromItems(
+  items: PdfTextItem[]
+): { actuals: AnnualMetricPoint[]; forecasts: AnnualMetricPoint[] } | null {
+  const lines = new Map<string, PdfTextItem[]>();
+  for (const it of items) {
+    const key = `${it.page}|${Math.round(it.y)}`;
+    if (!lines.has(key)) lines.set(key, []);
+    lines.get(key)!.push(it);
+  }
+
+  const numberRe = /^-?[\d,]+(\.\d+)?$/;
+  for (const [key, row] of lines) {
+    row.sort((a, b) => a.x - b.x);
+    const unitMatch = row
+      .map((i) => i.s)
+      .join("")
+      .match(/Free\s*Cash\s*Flow\s*To.*\(USD\s*(Mil|Bil|Tril)\)/i);
+    if (!unitMatch) continue;
+    const unitMultiplier = { mil: 1e6, bil: 1e9, tril: 1e12 }[
+      unitMatch[1].toLowerCase() as "mil" | "bil" | "tril"
+    ];
+
+    const values = row.filter((i) => numberRe.test(i.s.trim())).slice(0, 8);
+    if (values.length < 3) continue;
+
+    const page = parseInt(key.split("|")[0], 10);
+    const matchedYears: Array<number | null> = values.map((cell) => {
+      const rightEdge = cell.x + cell.w;
+      const yearItem = items.find(
+        (i) =>
+          i.page === page &&
+          /^\s*(19|20)\d\d\s*$/.test(i.s) &&
+          Math.abs(i.x + i.w - rightEdge) < 5
+      );
+      return yearItem ? parseInt(yearItem.s.trim(), 10) : null;
+    });
+
+    const anchorIdx = matchedYears.findIndex((y) => y != null);
+    const anchorYear = anchorIdx >= 0 ? matchedYears[anchorIdx]! : null;
+
+    const actuals: AnnualMetricPoint[] = [];
+    const forecasts: AnnualMetricPoint[] = [];
+    for (let idx = 0; idx < values.length; idx++) {
+      const fcfInUnits = cleanNumber(values[idx].s);
+      if (fcfInUnits == null) continue;
+      const year =
+        matchedYears[idx] ??
+        (anchorYear != null ? anchorYear + (idx - anchorIdx) : null);
+      const period =
+        year != null
+          ? String(year)
+          : idx < 3
+            ? `actual-${idx + 1}`
+            : `forecast-${idx - 2}`;
+      const point: AnnualMetricPoint = {
+        period,
+        value: fcfInUnits * unitMultiplier,
+      };
+      if (idx < 3) actuals.push(point);
+      else forecasts.push(point);
+    }
+
+    if (actuals.length === 0 && forecasts.length === 0) continue;
+    return { actuals, forecasts };
   }
   return null;
 }
@@ -226,12 +308,19 @@ export async function parseMorningstarPdf(
     result.earnings_growth = val != null ? val / 100 : null;
   }
 
-  // FCF (Morningstar's FCFF, latest actual year) — from cell positions, since the
-  // plain text fuses the row's eight values together.
+  // FCF (Morningstar's FCFF, latest actual year + multi-year series) — from cell
+  // positions, since the plain text fuses the row's eight values together.
   const fcfRow = extractFcfFromItems(items);
   if (fcfRow) {
     result.fcf = fcfRow.fcf;
     result.fcf_fiscal_year = fcfRow.fiscalYear;
+  }
+  const fcfSeries = extractMultiYearFcfFromItems(items);
+  if (fcfSeries && (fcfSeries.actuals.length > 0 || fcfSeries.forecasts.length > 0)) {
+    result.fcf_series = {
+      ...(fcfSeries.actuals.length > 0 ? { fcf: fcfSeries.actuals } : {}),
+      ...(fcfSeries.forecasts.length > 0 ? { fcfForecast: fcfSeries.forecasts } : {}),
+    };
   }
 
   // FCF yield
