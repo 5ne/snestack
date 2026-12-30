@@ -104,6 +104,13 @@ export interface QuoteData {
   dividendYield?: number | null;
   earningsGrowth?: number | null;
   revenueGrowth?: number | null;
+  roic?: number | null;
+  roe?: number | null;
+  grossMargin?: number | null;
+  operatingMargin?: number | null;
+  revenueGrowth5Y?: number | null;
+  epsGrowth5Y?: number | null;
+  multiYearJson?: string | null;
   // Computed from historical closes (see providers/*QuoteProvider.getHistoricalCloses).
   // Always populated here regardless of whether a Db was passed to QuoteAgent —
   // db persistence (for data-dump's own read-back) is a separate side effect.
@@ -125,6 +132,13 @@ export interface EquityData {
   dividendYield?: number | null;
   earningsGrowth?: number | null;
   revenueGrowth?: number | null;
+  roic?: number | null;
+  roe?: number | null;
+  grossMargin?: number | null;
+  operatingMargin?: number | null;
+  revenueGrowth5Y?: number | null;
+  epsGrowth5Y?: number | null;
+  multiYearJson?: string | null;
   redFlags: string[];
   // Morningstar-specific
   fairValue?: number | null;
