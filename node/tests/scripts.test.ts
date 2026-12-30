@@ -35,6 +35,7 @@ describe("cron scripts", () => {
       expect.arrayContaining([
         "src/domains/financial/scripts/swing-check.sh",
         "src/domains/financial/scripts/daily-analysis.sh",
+        "src/domains/financial/scripts/calibration-review.sh",
         "src/domains/travel/scripts/travel-catalog-nightly.sh",
       ])
     );

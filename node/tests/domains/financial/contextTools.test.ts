@@ -324,4 +324,106 @@ describe("financial contextTools (cache-read behavior)", () => {
       });
     });
   });
+
+  describe("compounder-metrics", () => {
+    it("reads cached rows only (never calling QuoteAgent or EquityAgent) for single ticker and 'all'", async () => {
+      const db = shared;
+      await db.addTicker("MSFT", "Microsoft", "PUBLIC");
+      await db.addTicker("WEAK", "Weak Co", "PUBLIC");
+      await db.addPosition("MSFT", 10, 350, "2026-06-01");
+      await db.addWatchlist("WEAK", "Turnaround");
+      const today = new Date().toISOString().split("T")[0];
+      await db.addFundamentals({
+        ...emptyFundamentalsFields,
+        ticker: "MSFT",
+        as_of_date: today,
+        source: "finnhub",
+        roic: 0.28,
+        fcf_margin: 0.34,
+        fcf_yield: 0.04,
+        gross_margin: 0.70,
+        debt_to_equity: 0.35,
+      });
+      await db.addFundamentals({
+        ...emptyFundamentalsFields,
+        ticker: "WEAK",
+        as_of_date: today,
+        source: "finnhub",
+        roic: 0.08,
+        fcf_yield: 0.03,
+        debt_to_equity: 1.8,
+      });
+      await db.close();
+
+      const single = await contextTools["compounder-metrics"]("msft");
+      expect(QuoteAgent).not.toHaveBeenCalled();
+      expect(EquityAgent).not.toHaveBeenCalled();
+      expect(single).toMatchObject({
+        ticker: "MSFT",
+        ok: true,
+        roicLatest: 0.28,
+      });
+
+      const universe = await contextTools["compounder-metrics"]("all");
+      expect(QuoteAgent).not.toHaveBeenCalled();
+      expect(EquityAgent).not.toHaveBeenCalled();
+      expect(universe).toMatchObject({
+        total: 2,
+        clean: ["MSFT"],
+        flagged: [expect.objectContaining({ ticker: "WEAK", ok: false })],
+      });
+    });
+  });
+
+  describe("calibration", () => {
+    it("reads cached checkpoints & outcomes without calling QuoteAgent or EquityAgent or mutating DB", async () => {
+      const db = shared;
+      await db.addTicker("MSFT", "Microsoft", "PUBLIC");
+      await db.addPosition("MSFT", 10, 350, "2026-06-01");
+      const dir = path.join(brainRoot, "financial", "brain", "investing", "public", "companies");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "MSFT.md"),
+        [
+          "# MSFT",
+          "",
+          "## Your thesis",
+          "",
+          "> Cloud moat.",
+          "",
+          "## Checkpoints",
+          "",
+          "- [2027-12-31] fcf_margin >= 0.25 | Enterprise pricing power holds",
+          "",
+        ].join("\n")
+      );
+      await db.close();
+
+      const res = await contextTools.calibration("msft");
+      expect(QuoteAgent).not.toHaveBeenCalled();
+      expect(EquityAgent).not.toHaveBeenCalled();
+      expect(res).toMatchObject({
+        ticker: "MSFT",
+        tickerCheckpoints: [
+          expect.objectContaining({
+            ticker: "MSFT",
+            metric: "fcf_margin",
+            operator: ">=",
+            targetValue: "0.25",
+            status: "pending",
+          }),
+        ],
+        tickerOutcomes: [],
+        strategyCalibration: {
+          "[Buffett]": expect.objectContaining({
+            strategyPrefix: "[Buffett]",
+            sampleGate: expect.objectContaining({ passed: false }),
+          }),
+          "[Long-term]": expect.objectContaining({
+            strategyPrefix: "[Long-term]",
+          }),
+        },
+      });
+    });
+  });
 });

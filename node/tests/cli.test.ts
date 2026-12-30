@@ -41,6 +41,10 @@ describe("CLI smoke tests", () => {
       expect.arrayContaining([
         expect.objectContaining({ method: "GET", pattern: "/api/health", scope: "core" }),
         expect.objectContaining({ method: "GET", pattern: "/api/domains/financial/positions", scope: "financial" }),
+        expect.objectContaining({ method: "GET", pattern: "/api/domains/financial/compounder-metrics", scope: "financial" }),
+        expect.objectContaining({ method: "GET", pattern: "/api/domains/financial/calibration", scope: "financial" }),
+        expect.objectContaining({ method: "POST", pattern: "/api/domains/financial/calibration/evaluate", scope: "financial" }),
+        expect.objectContaining({ method: "POST", pattern: "/api/domains/financial/calibration/propose", scope: "financial" }),
       ])
     );
   });
