@@ -179,4 +179,28 @@ describe("computeGateFacts", () => {
     await db.addPosition("INTU", 10, 500, "2026-06-02");
     expect((await computeGateFacts(db, "buffett-value", "INTU", opts())).noUsableContext).toBeNull();
   });
+
+  it("tracks buffett-bear ([Buffett-Bear]) independently from buffett-value and enforces fundamentals & watchlist thesis gates", async () => {
+    await db.addQuote("INTU", "2026-10-08", 1, 1, 1, 290, 1, 45, null, null);
+    await db.addQuote("INTU", "2026-10-04", 1, 1, 1, 255, 1, 32, null, null);
+    await db.addSignal("INTU", "2026-10-07T08:00:00.000Z", "BUY", 0.85, "[Buffett] fat pitch", false);
+    await db.addSignal("INTU", "2026-10-04T08:00:00.000Z", "HOLD", 0.72, "[Buffett-Bear] stress test clean", false);
+
+    // Without Morningstar data, buffett-bear has noUsableContext
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toContain("INTU");
+
+    fs.writeFileSync(path.join(reportsDir, "INTU-morningstar.pdf"), "x");
+    const bearFacts = await computeGateFacts(db, "buffett-bear", "INTU", opts());
+    expect(bearFacts.noUsableContext).toBeNull();
+    expect(bearFacts.lastRunAt?.toISOString()).toBe("2026-10-04T08:00:00.000Z");
+    expect(bearFacts.lastRunPrice).toBe(255);
+    expect(bearFacts.lastRunRsi).toBe(32);
+
+    await db.addWatchlist("INTU", "");
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toContain(
+      "watchlist ticker INTU has no recorded thesis"
+    );
+    await db.addPosition("INTU", 10, 500, "2026-06-02");
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toBeNull();
+  });
 });
