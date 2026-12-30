@@ -51,6 +51,13 @@ export interface FundamentalsRow {
   dividend_yield: number | null;
   earnings_growth: number | null;
   revenue_growth: number | null;
+  roic?: number | null;
+  roe?: number | null;
+  gross_margin?: number | null;
+  operating_margin?: number | null;
+  revenue_growth_5y?: number | null;
+  eps_growth_5y?: number | null;
+  multi_year_json?: string | null; // JSON-serialized MultiYearFundamentalSeries
   fair_value: number | null;
   price_to_fair_value: number | null;
   economic_moat: string | null;
@@ -80,6 +87,43 @@ export interface GateRunRow {
   verdict: string;
   rsi: number | null;
   price: number | null;
+  created_at: string;
+}
+
+export interface SignalOutcomeRow {
+  id: number;
+  signal_id: number;
+  ticker: string;
+  strategy_prefix: string;
+  horizon_days: number;
+  evaluated_at: string;
+  entry_price: number | null;
+  eval_price: number | null;
+  entry_fair_value: number | null;
+  eval_fair_value: number | null;
+  entry_moat: string | null;
+  eval_moat: string | null;
+  entry_fcf_margin: number | null;
+  eval_fcf_margin: number | null;
+  fundamental_thesis_held: number | null; // 1 = held/improved, 0 = impaired, null = insufficient fundamental data
+  brier_score: number | null;             // (confidence - outcome)^2 against fundamental_thesis_held
+  notes: string | null;
+}
+
+export type ThesisCheckpointOperator = ">=" | "<=" | "==" | ">" | "<";
+export type ThesisCheckpointStatus = "pending" | "passed" | "failed" | "expired";
+
+export interface ThesisCheckpointRow {
+  id: number;
+  ticker: string;
+  target_date: string;       // YYYY-MM-DD
+  metric: string;            // e.g. 'fcf_margin', 'roic', 'economic_moat', 'fair_value', 'debt_to_equity'
+  operator: ThesisCheckpointOperator;
+  target_value: string;      // numeric string or string literal (e.g. '0.20' or 'Wide')
+  description: string;
+  status: ThesisCheckpointStatus;
+  evaluated_at: string | null;
+  actual_value: string | null;
   created_at: string;
 }
 
@@ -166,6 +210,13 @@ const SCHEMA = `
     dividend_yield DOUBLE PRECISION,
     earnings_growth DOUBLE PRECISION,
     revenue_growth DOUBLE PRECISION,
+    roic DOUBLE PRECISION,
+    roe DOUBLE PRECISION,
+    gross_margin DOUBLE PRECISION,
+    operating_margin DOUBLE PRECISION,
+    revenue_growth_5y DOUBLE PRECISION,
+    eps_growth_5y DOUBLE PRECISION,
+    multi_year_json TEXT,
     fair_value DOUBLE PRECISION,
     price_to_fair_value DOUBLE PRECISION,
     economic_moat TEXT,
@@ -201,9 +252,62 @@ const SCHEMA = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_gate_runs_ticker_skill ON gate_runs(ticker, skill, run_at DESC);
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS roic DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS roe DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS gross_margin DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS operating_margin DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS revenue_growth_5y DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS eps_growth_5y DOUBLE PRECISION;
+  ALTER TABLE fundamentals ADD COLUMN IF NOT EXISTS multi_year_json TEXT;
+  CREATE TABLE IF NOT EXISTS signal_outcomes (
+    id SERIAL PRIMARY KEY,
+    signal_id INTEGER NOT NULL REFERENCES signals(id),
+    ticker TEXT NOT NULL REFERENCES tickers(symbol),
+    strategy_prefix TEXT NOT NULL,
+    horizon_days INTEGER NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    entry_price DOUBLE PRECISION,
+    eval_price DOUBLE PRECISION,
+    entry_fair_value DOUBLE PRECISION,
+    eval_fair_value DOUBLE PRECISION,
+    entry_moat TEXT,
+    eval_moat TEXT,
+    entry_fcf_margin DOUBLE PRECISION,
+    eval_fcf_margin DOUBLE PRECISION,
+    fundamental_thesis_held INTEGER,
+    brier_score DOUBLE PRECISION,
+    notes TEXT,
+    UNIQUE(signal_id, horizon_days)
+  );
+  CREATE INDEX IF NOT EXISTS idx_signal_outcomes_ticker ON signal_outcomes(ticker, strategy_prefix);
+  CREATE TABLE IF NOT EXISTS thesis_checkpoints (
+    id SERIAL PRIMARY KEY,
+    ticker TEXT NOT NULL REFERENCES tickers(symbol),
+    target_date TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    operator TEXT NOT NULL CHECK(operator IN ('>=','<=','==','>','<')),
+    target_value TEXT NOT NULL,
+    description TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','passed','failed','expired')),
+    evaluated_at TEXT,
+    actual_value TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(ticker, target_date, metric, operator, target_value)
+  );
+  CREATE INDEX IF NOT EXISTS idx_thesis_checkpoints_ticker ON thesis_checkpoints(ticker, status);
 `;
 
-const TABLES = ["tickers", "positions", "watchlist", "quotes", "fundamentals", "signals", "gate_runs"];
+const TABLES = [
+  "tickers",
+  "positions",
+  "watchlist",
+  "quotes",
+  "fundamentals",
+  "signals",
+  "gate_runs",
+  "signal_outcomes",
+  "thesis_checkpoints",
+];
 
 /**
  * Postgres-backed store (Supabase in production). Same method surface as the
@@ -412,6 +516,7 @@ export class Db {
     const cols = [
       "ticker", "as_of_date", "source", "pe_ratio", "pb_ratio", "debt_to_equity", "fcf", "fcf_fiscal_year",
       "fcf_yield", "fcf_margin", "fcf_positive", "dividend_yield", "earnings_growth", "revenue_growth",
+      "roic", "roe", "gross_margin", "operating_margin", "revenue_growth_5y", "eps_growth_5y", "multi_year_json",
       "fair_value", "price_to_fair_value", "economic_moat", "morningstar_rating", "uncertainty",
       "capital_allocation", "red_flags", "fetched_at",
     ] as const;
@@ -433,6 +538,17 @@ export class Db {
     return this.one(
       "SELECT * FROM fundamentals WHERE ticker = $1 AND source = $2 ORDER BY as_of_date DESC, fetched_at DESC LIMIT 1",
       [ticker, source]
+    );
+  }
+
+  getFundamentalsHistory(
+    ticker: string,
+    source: "finnhub" | "morningstar",
+    limit = 12
+  ): Promise<FundamentalsRow[]> {
+    return this.many(
+      "SELECT * FROM fundamentals WHERE ticker = $1 AND source = $2 ORDER BY as_of_date DESC, fetched_at DESC LIMIT $3",
+      [ticker, source, limit]
     );
   }
 
@@ -514,10 +630,162 @@ export class Db {
     );
   }
 
+  // ── Thesis checkpoints ─────────────────────────────────────────────────────
+
+  async upsertThesisCheckpoint(
+    row: Omit<ThesisCheckpointRow, "id" | "status" | "evaluated_at" | "actual_value" | "created_at"> & {
+      status?: ThesisCheckpointStatus;
+      evaluated_at?: string | null;
+      actual_value?: string | null;
+      created_at?: string;
+    }
+  ): Promise<boolean> {
+    if (![">=", "<=", "==", ">", "<"].includes(row.operator)) return false;
+    if (row.status !== undefined && !["pending", "passed", "failed", "expired"].includes(row.status)) {
+      return false;
+    }
+    const existing = await this.one<ThesisCheckpointRow>(
+      `SELECT * FROM thesis_checkpoints
+       WHERE ticker = $1 AND target_date = $2 AND metric = $3 AND operator = $4 AND target_value = $5`,
+      [row.ticker, row.target_date, row.metric, row.operator, row.target_value]
+    );
+    const finalStatus = row.status !== undefined ? row.status : (existing?.status ?? "pending");
+    const finalEvaluatedAt = row.evaluated_at !== undefined ? row.evaluated_at : (existing?.evaluated_at ?? null);
+    const finalActualValue = row.actual_value !== undefined ? row.actual_value : (existing?.actual_value ?? null);
+    const finalCreatedAt = existing?.created_at ?? row.created_at ?? new Date().toISOString();
+
+    return this.write(
+      `INSERT INTO thesis_checkpoints (
+         ticker, target_date, metric, operator, target_value, description,
+         status, evaluated_at, actual_value, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (ticker, target_date, metric, operator, target_value) DO UPDATE SET
+         description = EXCLUDED.description,
+         status = EXCLUDED.status,
+         evaluated_at = EXCLUDED.evaluated_at,
+         actual_value = EXCLUDED.actual_value`,
+      [
+        row.ticker,
+        row.target_date,
+        row.metric,
+        row.operator,
+        row.target_value,
+        row.description,
+        finalStatus,
+        finalEvaluatedAt,
+        finalActualValue,
+        finalCreatedAt,
+      ]
+    );
+  }
+
+  getThesisCheckpoints(ticker?: string): Promise<ThesisCheckpointRow[]> {
+    if (ticker) {
+      return this.many(
+        "SELECT * FROM thesis_checkpoints WHERE ticker = $1 ORDER BY target_date ASC, id ASC",
+        [ticker]
+      );
+    }
+    return this.many("SELECT * FROM thesis_checkpoints ORDER BY ticker ASC, target_date ASC, id ASC");
+  }
+
+  // ── Signal outcomes (Tetlock Brier calibration) ────────────────────────────
+
+  upsertSignalOutcome(
+    row: Omit<SignalOutcomeRow, "id" | "evaluated_at"> & { evaluated_at?: string }
+  ): Promise<boolean> {
+    const cols = [
+      "signal_id",
+      "ticker",
+      "strategy_prefix",
+      "horizon_days",
+      "evaluated_at",
+      "entry_price",
+      "eval_price",
+      "entry_fair_value",
+      "eval_fair_value",
+      "entry_moat",
+      "eval_moat",
+      "entry_fcf_margin",
+      "eval_fcf_margin",
+      "fundamental_thesis_held",
+      "brier_score",
+      "notes",
+    ] as const;
+    const values = cols.map((c) =>
+      c === "evaluated_at"
+        ? (row.evaluated_at ?? new Date().toISOString())
+        : ((row as unknown as Record<string, unknown>)[c] ?? null)
+    );
+    const updates = cols
+      .filter((c) => !["signal_id", "horizon_days"].includes(c))
+      .map((c) => `${c} = EXCLUDED.${c}`)
+      .join(", ");
+    return this.write(
+      `INSERT INTO signal_outcomes (${cols.join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(", ")})
+       ON CONFLICT (signal_id, horizon_days) DO UPDATE SET ${updates}`,
+      values
+    );
+  }
+
+  getSignalOutcomes(opts?: {
+    ticker?: string;
+    strategyPrefix?: string;
+    limit?: number;
+  }): Promise<SignalOutcomeRow[]> {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (opts?.ticker) {
+      values.push(opts.ticker);
+      clauses.push(`ticker = $${values.length}`);
+    }
+    if (opts?.strategyPrefix) {
+      values.push(opts.strategyPrefix);
+      clauses.push(`strategy_prefix = $${values.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    let limitClause = "";
+    if (opts?.limit != null) {
+      values.push(opts.limit);
+      limitClause = ` LIMIT $${values.length}`;
+    }
+    return this.many(
+      `SELECT * FROM signal_outcomes ${where} ORDER BY evaluated_at DESC, id DESC${limitClause}`,
+      values
+    );
+  }
+
+  async getUnevaluatedSignals(horizonDays: number, nowIso: string): Promise<SignalRow[]> {
+    const nowMs = Date.parse(nowIso);
+    if (!isFinite(nowMs)) return [];
+    const cutoffMs = nowMs - horizonDays * 86_400_000;
+    const candidates = await this.many<SignalRow>(
+      `SELECT s.* FROM signals s
+       LEFT JOIN signal_outcomes o ON o.signal_id = s.id AND o.horizon_days = $1
+       WHERE o.id IS NULL
+       ORDER BY s.date ASC, s.id ASC`,
+      [horizonDays]
+    );
+    return candidates.filter((s) => {
+      const ts = parseSignalDateMs(s.date);
+      return isFinite(ts) && ts <= cutoffMs;
+    });
+  }
+
   /** Close the connection pool. */
   close(): Promise<void> {
     return this.pool.end();
   }
+}
+
+/** Parse `signals.date` ("YYYY-MM-DD", "YYYY-MM-DD HH:MM:SS", or ISO-8601) into epoch ms UTC. */
+function parseSignalDateMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return Date.parse(`${trimmed}T00:00:00.000Z`);
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)) {
+    return Date.parse(`${trimmed.replace(" ", "T")}Z`);
+  }
+  return Date.parse(trimmed);
 }
 
 /** Never let a connection string (which embeds the password) reach a log or error message. */
