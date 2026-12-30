@@ -179,4 +179,29 @@ describe("computeGateFacts", () => {
     await db.addPosition("INTU", 10, 500, "2026-06-02");
     expect((await computeGateFacts(db, "buffett-value", "INTU", opts())).noUsableContext).toBeNull();
   });
+
+  it("tracks buffett-bear ([Buffett-Bear]) independently from buffett-value ([Buffett]) and enforces fundamentals & watchlist thesis gates", async () => {
+    await db.addQuote("INTU", "2026-10-08", 1, 1, 1, 290, 1, 45, null, null);
+    await db.addQuote("INTU", "2026-10-04", 1, 1, 1, 250, 1, 33, null, null);
+    await db.addSignal("INTU", "2026-10-07T08:00:00.000Z", "BUY", 0.8, "[Buffett] wide moat at discount", false);
+    await db.addSignal("INTU", "2026-10-04T08:00:00.000Z", "HOLD", 0.72, "[Buffett-Bear] manageable capex risk", false);
+
+    // Without Morningstar fundamentals, buffett-bear has noUsableContext
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toContain("INTU");
+
+    fs.writeFileSync(path.join(reportsDir, "INTU-morningstar.pdf"), "x");
+    const bearFacts = await computeGateFacts(db, "buffett-bear", "INTU", opts());
+    expect(bearFacts.noUsableContext).toBeNull();
+    expect(bearFacts.lastRunAt?.toISOString()).toBe("2026-10-04T08:00:00.000Z");
+    expect(bearFacts.lastRunPrice).toBe(250);
+    expect(bearFacts.lastRunRsi).toBe(33);
+
+    // Unanchored watchlist ticker is skipped for buffett-bear too, while held positions run
+    await db.addWatchlist("INTU", "");
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toContain(
+      "watchlist ticker INTU has no recorded thesis"
+    );
+    await db.addPosition("INTU", 10, 500, "2026-06-02");
+    expect((await computeGateFacts(db, "buffett-bear", "INTU", opts())).noUsableContext).toBeNull();
+  });
 });

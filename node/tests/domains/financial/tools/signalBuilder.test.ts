@@ -23,10 +23,12 @@ describe("buildSignalsFromDir", () => {
   it("builds signals with the skill prefix, confidence and reasoning", async () => {
     write("INTU-long-term-quality.md", "text\nVERDICT: BUY | 0.6 | Cheap with a 40% FCF margin.\n");
     write("INTU-buffett-value.md", "text\nVERDICT: HOLD | 0.75 | Wide moat, wait for 0.85x fair value.\n");
+    write("INTU-buffett-bear.md", "text\nVERDICT: SELL | 0.7 | GAAP EPS outpaces shrinking FCF conversion.\n");
     write("MSFT-swing-trading-large-cap.md", "text\nVERDICT: SELL | 0.65 | RSI 73.85 is overbought.\n");
     const r = buildSignalsFromDir(dir);
     expect(r.errors).toEqual([]);
     expect(r.signals).toEqual([
+      { ticker: "INTU", recommendation: "SELL", confidence: 0.7, reasoning: "[Buffett-Bear] GAAP EPS outpaces shrinking FCF conversion.", fromWatchlist: false },
       { ticker: "INTU", recommendation: "HOLD", confidence: 0.75, reasoning: "[Buffett] Wide moat, wait for 0.85x fair value.", fromWatchlist: false },
       { ticker: "INTU", recommendation: "BUY", confidence: 0.6, reasoning: "[Long-term] Cheap with a 40% FCF margin.", fromWatchlist: false },
       { ticker: "MSFT", recommendation: "SELL", confidence: 0.65, reasoning: "[Swing] RSI 73.85 is overbought.", fromWatchlist: false },
@@ -35,9 +37,10 @@ describe("buildSignalsFromDir", () => {
 
   it("keeps NONE verdicts out of the signals", async () => {
     write("NVDA-swing-trading-large-cap.md", "VERDICT: NONE | 0.9 | Very High uncertainty makes it ineligible.");
+    write("CRWD-buffett-bear.md", "VERDICT: NONE | 0.85 | Watchlist ticker with no acute forensic warning.");
     const r = buildSignalsFromDir(dir);
     expect(r.signals).toEqual([]);
-    expect(r.noSignal).toEqual(["NVDA-swing-trading-large-cap.md"]);
+    expect(r.noSignal).toEqual(["CRWD-buffett-bear.md", "NVDA-swing-trading-large-cap.md"]);
   });
 
   it("reports a missing or invalid verdict as an error without dropping the valid ones", async () => {
@@ -75,7 +78,9 @@ describe("buildSignalsFromDir", () => {
     );
     write("RIVN-swing-trading-large-cap.md", "No setup.\nVERDICT: NONE | 0.97 | Weak bounce\n");
     write("GOOG-swing-trading-large-cap.md", "Oversold.\nVERDICT: BUY | 0.85 | Oversold quality\n");
+    write("GOOG-buffett-bear.md", "Stress test passed.\nVERDICT: HOLD | 0.72 | Manageable AI capex risk\n");
     expect(collectEvaluationsFromDir(dir)).toEqual([
+      { ticker: "GOOG", skill: "buffett-bear", verdict: "HOLD", rsi: 14.87, price: 175.0 },
       { ticker: "GOOG", skill: "swing-trading-large-cap", verdict: "BUY", rsi: 14.87, price: 175.0 },
       { ticker: "RIVN", skill: "swing-trading-large-cap", verdict: "NONE", rsi: 15.8, price: 12.34 },
     ]);
@@ -98,6 +103,7 @@ describe("buildSignalsFromDir", () => {
       write("AAPL-long-term-quality.md", "VERDICT: HOLD | 0.7 | Intact ecosystem moat.");
       write("GOOG-long-term-quality.md", "VERDICT: BUY | 0.75 | Wide moat at a discount.");
       write("GOOG-buffett-value.md", "VERDICT: BUY | 0.8 | Exemplary allocator at 0.86x fair value.");
+      write("GOOG-buffett-bear.md", "VERDICT: HOLD | 0.7 | Stress test passed with AI capex watch.");
       write("MSFT-long-term-quality.md", "VERDICT: HOLD | 0.65 | Enterprise cloud durability.");
       write("GOOG-swing-trading-large-cap.md", "VERDICT: BUY | 0.8 | RSI oversold bounce.");
 
@@ -113,6 +119,7 @@ describe("buildSignalsFromDir", () => {
       expect(byKey["GOOG:[Long-term]"]).toContain(`[Long-term] ${NO_THESIS_TAG} Wide moat at a discount.`);
       expect(byKey["GOOG:[Long-term]"]).toContain("Buffett research needed: research GOOG across the 5 Buffett owner pillars");
       expect(byKey["GOOG:[Buffett]"]).toContain(`[Buffett] ${NO_THESIS_TAG} Exemplary allocator at 0.86x fair value.`);
+      expect(byKey["GOOG:[Buffett-Bear]"]).toContain(`[Buffett-Bear] ${NO_THESIS_TAG} Stress test passed with AI capex watch.`);
       expect(byKey["MSFT:[Long-term]"]).toContain(`[Long-term] ${NO_THESIS_TAG} Enterprise cloud durability.`);
       // Swing signal is never tagged for long-term thesis absence
       expect(byKey["GOOG:[Swing]"]).toBe("[Swing] RSI oversold bounce.");
@@ -175,11 +182,25 @@ describe("filterUnchangedSignals", () => {
     const { changed } = await filterUnchangedSignals(db, [swing("MSFT", "SELL"), buffettSell]);
     expect(changed).toHaveLength(2);
 
-    // Once [Buffett] SELL is recorded, an unchanged [Buffett] SELL IS suppressed
+    // Once [Buffett] SELL is recorded, an unchanged [Buffett] SELL IS suppressed, while a [Buffett-Bear] SELL still passes through
     await db.addSignal("MSFT", "2026-10-12T08:00:00.000Z", "SELL", 0.8, "[Buffett] extreme valuation detachment");
-    const after = await filterUnchangedSignals(db, [buffettSell]);
-    expect(after.changed).toEqual([]);
-    expect(after.unchanged).toHaveLength(1);
+    const buffettBearSell: BuiltSignal = {
+      ticker: "MSFT",
+      recommendation: "SELL",
+      confidence: 0.8,
+      reasoning: "[Buffett-Bear] ROIC eroded 4.5pp below 5yr median",
+      fromWatchlist: false,
+    };
+    const after = await filterUnchangedSignals(db, [buffettSell, buffettBearSell]);
+    expect(after.changed).toEqual([buffettBearSell]);
+    expect(after.unchanged).toEqual([buffettSell]);
+
+    // And recording [Buffett-Bear] SELL suppresses an unchanged [Buffett-Bear] SELL without touching [Buffett] BUY
+    await db.addSignal("MSFT", "2026-10-12T09:00:00.000Z", "SELL", 0.8, "[Buffett-Bear] ROIC eroded 4.5pp below 5yr median");
+    const buffettBuy: BuiltSignal = { ...buffettSell, recommendation: "BUY", reasoning: "[Buffett] back to 0.85x fair value" };
+    const afterBear = await filterUnchangedSignals(db, [buffettBearSell, buffettBuy]);
+    expect(afterBear.changed).toEqual([buffettBuy]);
+    expect(afterBear.unchanged).toEqual([buffettBearSell]);
   });
 
   it("filters independently per ticker", async () => {
