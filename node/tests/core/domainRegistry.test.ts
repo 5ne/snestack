@@ -28,6 +28,7 @@ describe("domainRegistry", () => {
 
     expect(getDomainScriptsDir("financial", nodeDir)).toBe(path.join(nodeDir, "src/domains/financial/scripts"));
     expect(listDomainScripts("financial", nodeDir)).toEqual([
+      "calibration-review.sh",
       "daily-analysis.sh",
       "data-refresh-daily.sh",
       "data-refresh-intraday.sh",
@@ -36,6 +37,7 @@ describe("domainRegistry", () => {
 
     expect(listAllDomainScripts(nodeDir)).toEqual({
       financial: [
+        "calibration-review.sh",
         "daily-analysis.sh",
         "data-refresh-daily.sh",
         "data-refresh-intraday.sh",

@@ -15,7 +15,21 @@ import { ApiHttpError, type ApiRoute, type CliContext, type DomainApiModule } fr
 import { defaultReportsDir } from "./agents/equityAgent";
 import { TraderAgent } from "./agents/traderAgent";
 import { loadCacheAgeGetters, resolveTickerUniverse } from "./cliHelpers";
-import { computeTickerDataQuality, loadDataQualityTolerances } from "./dataQuality";
+import { computeTickerDataQuality, defaultQualityBarPath, loadDataQualityTolerances } from "./dataQuality";
+import {
+  loadTickerCompounderMetricsFromDb,
+  loadUniverseCompounderMetricsFromDb,
+  type TickerCompounderMetrics,
+  type UniverseCompounderMetricsReport,
+} from "./compounderMetrics";
+import {
+  evaluateMaturedSignals,
+  evaluateTickerCheckpoints,
+  evaluateUniverseCheckpoints,
+  loadCalibrationContextFromDb,
+  type CalibrationContextPayload,
+  type CalibrationSampleGate,
+} from "./thesisCalibration";
 import { DATA_REFRESH_TIERS, runDataRefresh, type DataRefreshTier } from "./dataRefresh";
 import { equityDataFromCache } from "./fundamentalsCache";
 import { financialRunExpectations, financialRunStatsTargets } from "./runExpectations";
@@ -521,11 +535,12 @@ const routes: ApiRoute[] = [
           (f) =>
             f.endsWith("-long-term-quality.md") ||
             f.endsWith("-swing-trading-large-cap.md") ||
-            f.endsWith("-buffett-value.md")
+            f.endsWith("-buffett-value.md") ||
+            f.endsWith("-buffett-bear.md")
         );
       if (files.length === 0) {
         throw new ValidationError(
-          `No *-long-term-quality.md, *-swing-trading-large-cap.md, or *-buffett-value.md files found in ${dir}`
+          `No *-long-term-quality.md, *-swing-trading-large-cap.md, *-buffett-value.md, or *-buffett-bear.md files found in ${dir}`
         );
       }
 
@@ -704,6 +719,209 @@ const routes: ApiRoute[] = [
           throw new ApiHttpError("Run summary email failed", 502, "email_failed");
         }
         return { dryRun: false, sent: true, report, text };
+      } finally {
+        await db.close();
+      }
+    },
+  },
+
+  // ── Compounder Metrics & Tetlock Calibration ──────────────────────────────
+  {
+    method: "GET",
+    pattern: "/api/domains/financial/compounder-metrics",
+    summary: "Return deterministic ROIC, FCF conversion, and forensic metrics from cached fundamentals",
+    handler: async (req) => {
+      const config = getConfig();
+      const db = await Db.open(config.getDatabaseUrl());
+      try {
+        const rawTicker = req.query.ticker?.trim();
+        if (rawTicker) {
+          return await loadTickerCompounderMetricsFromDb(db, normalizeTicker(rawTicker));
+        }
+        return await loadUniverseCompounderMetricsFromDb(db);
+      } finally {
+        await db.close();
+      }
+    },
+  },
+  {
+    method: "GET",
+    pattern: "/api/domains/financial/calibration",
+    summary: "Return read-only Tetlock Brier calibration summary and falsifiable thesis checkpoints",
+    handler: async (req) => {
+      const config = getConfig();
+      const db = await Db.open(config.getDatabaseUrl());
+      try {
+        const rawTicker = req.query.ticker?.trim();
+        const subject = rawTicker ? normalizeTicker(rawTicker) : undefined;
+        return await loadCalibrationContextFromDb({
+          db,
+          subject,
+          brainRoot: config.getBrainRoot(),
+        });
+      } finally {
+        await db.close();
+      }
+    },
+  },
+  {
+    method: "POST",
+    pattern: "/api/domains/financial/calibration/evaluate",
+    summary: "Evaluate matured signals and falsifiable thesis checkpoints from cached Postgres rows",
+    handler: async (req) => {
+      const body = asObject(req.body);
+      const rawTicker = typeof body.ticker === "string" && body.ticker.trim() ? body.ticker.trim() : undefined;
+      const ticker = rawTicker ? normalizeTicker(rawTicker) : undefined;
+      const config = getConfig();
+      const brainRoot = config.getBrainRoot();
+      const db = await Db.open(config.getDatabaseUrl());
+      try {
+        if (ticker) {
+          await evaluateTickerCheckpoints({ db, ticker, brainRoot });
+        } else {
+          await evaluateUniverseCheckpoints({ db, brainRoot });
+        }
+        const { evaluatedCount } = await evaluateMaturedSignals({ db });
+        const context = await loadCalibrationContextFromDb({ db, subject: ticker, brainRoot });
+        return { evaluatedCount, ...context };
+      } finally {
+        await db.close();
+      }
+    },
+  },
+  {
+    method: "POST",
+    pattern: "/api/domains/financial/calibration/propose",
+    summary: "Generate a status: proposed calibration-tuning feature request when the two-tier sample gate passes",
+    handler: async (req) => {
+      const body = asObject(req.body);
+      const dryRun = Boolean(body.dryRun);
+      const strategyPrefix =
+        typeof body.strategyPrefix === "string" && body.strategyPrefix.trim()
+          ? body.strategyPrefix.trim()
+          : "[Buffett]";
+      const config = getConfig();
+      const brainRoot = config.getBrainRoot();
+      const db = await Db.open(config.getDatabaseUrl());
+      try {
+        const context = await loadCalibrationContextFromDb({ db, brainRoot });
+        const summary = context.strategyCalibration[strategyPrefix];
+        const sampleGate = summary?.sampleGate ?? null;
+        if (!summary || !sampleGate?.passed) {
+          return {
+            proposed: false,
+            dryRun,
+            strategyPrefix,
+            sampleGate,
+            filePath: null,
+          };
+        }
+
+        const today = new Date().toISOString().slice(0, 10);
+        const qualityBarPath = defaultQualityBarPath();
+        const qualityBarText = fs.existsSync(qualityBarPath)
+          ? fs.readFileSync(qualityBarPath, "utf8")
+          : "";
+        const playbookPath = path.join(path.dirname(qualityBarPath), "buffett-playbook.md");
+        const playbookText = fs.existsSync(playbookPath)
+          ? fs.readFileSync(playbookPath, "utf8")
+          : "";
+
+        const scoredOutcomes = context.tickerOutcomes
+          .filter(
+            (o) =>
+              o.strategy_prefix === strategyPrefix &&
+              o.fundamental_thesis_held != null &&
+              o.brier_score != null
+          )
+          .slice(0, 100);
+
+        const systemPrompt =
+          "You are a quantitative investment calibration reviewer following Philip Tetlock's Superforecasting discipline. " +
+          "Given Brier calibration statistics, anomalous buckets, and exact scored signal outcomes, propose targeted, " +
+          "evidence-backed diff lines for `references/quality-bar.md` or `references/buffett-playbook.md`. " +
+          "Cite exact `signal_id` numbers and ticker outcomes. Do NOT include YAML frontmatter (the caller wraps your " +
+          "markdown body with frontmatter). Be concise, rigorous, and conservative.";
+
+        const userPrompt = [
+          `Strategy: ${strategyPrefix}`,
+          `Date: ${today}`,
+          "",
+          "## Calibration Summary (JSON)",
+          JSON.stringify(summary, null, 2),
+          "",
+          "## Scored Signal Outcomes (JSON)",
+          JSON.stringify(
+            scoredOutcomes.map((o) => ({
+              signal_id: o.signal_id,
+              ticker: o.ticker,
+              horizon_days: o.horizon_days,
+              fundamental_thesis_held: o.fundamental_thesis_held,
+              brier_score: o.brier_score,
+              entry_fair_value: o.entry_fair_value,
+              eval_fair_value: o.eval_fair_value,
+              entry_moat: o.entry_moat,
+              eval_moat: o.eval_moat,
+              notes: o.notes,
+            })),
+            null,
+            2
+          ),
+          "",
+          "## Current references/quality-bar.md",
+          qualityBarText,
+          "",
+          "## Current references/buffett-playbook.md",
+          playbookText,
+        ].join("\n");
+
+        const { output } = await runPrompt(config.getExecutorApiKey(), systemPrompt, userPrompt, {
+          tier: "normal",
+          maxTokens: 3000,
+          label: "financial/calibration-review",
+        });
+
+        const frontmatter = [
+          "---",
+          "domain: financial",
+          "status: proposed",
+          "impact: medium",
+          "effort: small",
+          `created: ${today}`,
+          "source: calibration-review",
+          "---",
+          "",
+        ].join("\n");
+
+        const bodyText = output.trim().replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "");
+        const markdown = `${frontmatter}${bodyText}\n`;
+        const filePath = path.join(
+          brainRoot,
+          "financial",
+          "feature-requests",
+          `${today}-buffett-calibration-tuning.md`
+        );
+
+        if (!dryRun) {
+          fs.mkdirSync(path.dirname(filePath), { recursive: true });
+          const problem = writeVerified(filePath, markdown);
+          if (problem) {
+            throw new ApiHttpError(
+              `Failed to write calibration proposal: ${problem}`,
+              500,
+              "write_verification_failed"
+            );
+          }
+        }
+
+        return {
+          proposed: true,
+          dryRun,
+          strategyPrefix,
+          sampleGate,
+          filePath,
+          markdown,
+        };
       } finally {
         await db.close();
       }
@@ -1153,6 +1371,144 @@ function registerCli(program: Command, ctx: CliContext): void {
           console.log(res.sent ? `Email sent: ${res.count} signals` : "Email failed (signals not recorded)");
         }
       });
+    });
+
+  // ── Compounder metrics & calibration ─────────────────────────────────────
+  program
+    .command("compounder-metrics [ticker]")
+    .description("Print deterministic ROIC, FCF conversion, and accounting-forensic metrics from cached DB rows")
+    .option("--json", "Output raw JSON")
+    .action(async (ticker: string | undefined, opts: { json?: boolean }) => {
+      const res = await ctx.getClient().get<TickerCompounderMetrics | UniverseCompounderMetricsReport>(
+        "/api/domains/financial/compounder-metrics",
+        { ticker }
+      );
+      if (ctx.isJson() || opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const fmtPct = (v: number | null) => (v == null ? "n/a" : `${(v * 100).toFixed(1)}%`);
+      const printOne = (m: TickerCompounderMetrics) => {
+        console.log(
+          `${m.ticker.padEnd(6)} ${m.ok ? "OK" : "FLAG"}  ROIC=${fmtPct(m.roicLatest)} (5y med ${fmtPct(m.roic5YrMedian)}, ${m.roicTrend})  ` +
+            `FCF margin=${fmtPct(m.fcfMarginLatest)}  GM=${fmtPct(m.grossMarginLatest)}  MS FCF=${m.morningstarFcf3YrTrend}`
+        );
+        m.flags.forEach((f) => console.log(`  - [${f.kind}] ${f.message}`));
+      };
+      if ("tickers" in res) {
+        console.log(`Compounder metrics (${res.clean.length}/${res.total} clean):`);
+        res.tickers.forEach(printOne);
+      } else {
+        printOne(res);
+      }
+    });
+
+  program
+    .command("calibration")
+    .description("Inspect or evaluate Tetlock Brier signal calibration and falsifiable thesis checkpoints")
+    .option("--ticker <ticker>", "Filter checkpoints and outcomes to a single ticker")
+    .option("--evaluate", "Evaluate matured signals and checkpoints before returning the summary")
+    .option("--propose", "Run the two-tier sample gate and draft a status: proposed feature request when triggered")
+    .option("--dry-run", "With --propose: draft without writing to <brain>/financial/feature-requests/")
+    .option("--json", "Output raw JSON")
+    .action(
+      async (opts: {
+        ticker?: string;
+        evaluate?: boolean;
+        propose?: boolean;
+        dryRun?: boolean;
+        json?: boolean;
+      }) => {
+        if (opts.propose) {
+          const res = await ctx.getClient().post<{
+            proposed: boolean;
+            dryRun: boolean;
+            strategyPrefix: string;
+            sampleGate: CalibrationSampleGate | null;
+            filePath: string | null;
+          }>("/api/domains/financial/calibration/propose", {
+            dryRun: Boolean(opts.dryRun),
+          });
+          if (ctx.isJson() || opts.json) {
+            console.log(JSON.stringify(res, null, 2));
+            return;
+          }
+          if (!res.proposed) {
+            console.log(`Calibration proposal skipped: ${res.sampleGate?.reason ?? "sample gate not met"}`);
+          } else {
+            console.log(
+              `${res.dryRun ? "[dry-run] Would write" : "Wrote"} calibration proposal: ${res.filePath}`
+            );
+          }
+          return;
+        }
+
+        const res = opts.evaluate
+          ? await ctx.getClient().post<CalibrationContextPayload & { evaluatedCount: number }>(
+              "/api/domains/financial/calibration/evaluate",
+              { ticker: opts.ticker }
+            )
+          : await ctx.getClient().get<CalibrationContextPayload>(
+              "/api/domains/financial/calibration",
+              { ticker: opts.ticker }
+            );
+
+        if (ctx.isJson() || opts.json) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+
+        if ("evaluatedCount" in res) {
+          console.log(`Evaluated ${res.evaluatedCount} matured signal outcome(s).`);
+        }
+        for (const [prefix, summary] of Object.entries(res.strategyCalibration)) {
+          console.log(
+            `\n${prefix}: ${summary.scoredOutcomeCount} scored outcome(s) across ${summary.distinctTickers.length} ticker(s)` +
+              (summary.overallMeanBrierScore != null
+                ? ` | Brier=${summary.overallMeanBrierScore.toFixed(4)} | Hit=${(
+                    (summary.overallHitRate ?? 0) * 100
+                  ).toFixed(1)}%`
+                : "")
+          );
+          console.log(`  Sample gate: ${summary.sampleGate.passed ? "PASSED" : "NOT MET"} — ${summary.sampleGate.reason}`);
+        }
+        if (res.tickerCheckpoints.length > 0) {
+          console.log(`\nCheckpoints (${res.tickerCheckpoints.length}):`);
+          res.tickerCheckpoints.forEach((cp) => {
+            const targetDate = "target_date" in cp ? cp.target_date : cp.targetDate;
+            const targetValue = "target_value" in cp ? cp.target_value : cp.targetValue;
+            console.log(`  [${cp.status}] ${cp.ticker} ${targetDate}: ${cp.metric} ${cp.operator} ${targetValue} — ${cp.description}`);
+          });
+        }
+      }
+    );
+
+  program
+    .command("calibration-propose")
+    .description("Run the two-tier sample gate and draft a status: proposed calibration-tuning feature request")
+    .option("--dry-run", "Draft without writing to <brain>/financial/feature-requests/")
+    .option("--json", "Output raw JSON")
+    .action(async (opts: { dryRun?: boolean; json?: boolean }) => {
+      const res = await ctx.getClient().post<{
+        proposed: boolean;
+        dryRun: boolean;
+        strategyPrefix: string;
+        sampleGate: CalibrationSampleGate | null;
+        filePath: string | null;
+      }>("/api/domains/financial/calibration/propose", {
+        dryRun: Boolean(opts.dryRun),
+      });
+      if (ctx.isJson() || opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (!res.proposed) {
+        console.log(`Calibration proposal skipped: ${res.sampleGate?.reason ?? "sample gate not met"}`);
+      } else {
+        console.log(
+          `${res.dryRun ? "[dry-run] Would write" : "Wrote"} calibration proposal: ${res.filePath}`
+        );
+      }
     });
 }
 

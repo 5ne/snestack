@@ -10,6 +10,8 @@ import { quoteDataFromCache, equityDataFromCache } from "./fundamentalsCache";
 import { resolveTickerUniverse } from "./cliHelpers";
 import { companyBrainPath, evaluateThesisCoverage } from "./thesisCoverage";
 import { loadTickerDataQualityFromDb, loadUniverseDataQualityFromDb } from "./dataQuality";
+import { loadTickerCompounderMetricsFromDb, loadUniverseCompounderMetricsFromDb } from "./compounderMetrics";
+import { loadCalibrationContextFromDb } from "./thesisCalibration";
 
 const logger = getLogger("financial/contextTools");
 
@@ -120,6 +122,35 @@ export const contextTools: ContextToolMap = {
         return await loadUniverseDataQualityFromDb(db);
       }
       return await loadTickerDataQualityFromDb(db, trimmed);
+    } finally {
+      await db.close();
+    }
+  },
+
+  "compounder-metrics": async (subject) => {
+    const config = getConfig();
+    const db = await Db.open(config.getDatabaseUrl());
+    try {
+      const trimmed = subject.trim();
+      const isFullUniverse = trimmed === "" || trimmed === "*" || trimmed.toLowerCase() === "all";
+      if (isFullUniverse) {
+        return await loadUniverseCompounderMetricsFromDb(db);
+      }
+      return await loadTickerCompounderMetricsFromDb(db, trimmed);
+    } finally {
+      await db.close();
+    }
+  },
+
+  calibration: async (subject) => {
+    const config = getConfig();
+    const db = await Db.open(config.getDatabaseUrl());
+    try {
+      return await loadCalibrationContextFromDb({
+        db,
+        subject,
+        brainRoot: config.getBrainRoot(),
+      });
     } finally {
       await db.close();
     }
