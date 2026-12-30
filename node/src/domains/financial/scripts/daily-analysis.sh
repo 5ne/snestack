@@ -110,6 +110,41 @@ while IFS= read -r SKILL; do
   done <<< "$TICKERS"
 done <<< "$SKILL_LIST"
 
+# Step 2b: conditional adversarial red-team (`buffett-bear`, `--gated`) — skipped if `buffett-bear`
+# was already explicitly listed in `$SKILLS`. Runs only when (a) today's `buffett-value` write-up
+# produced a `VERDICT: BUY` recommendation, OR (b) the ticker is a held position (`isPosition === true`
+# or `isWatchlist === false` in data-dump.json), respecting `buffett-bear`'s 30-day gate so quiet days cost 0 tokens.
+if ! echo "$SKILL_LIST" | grep -qx 'buffett-bear'; then
+  HELD_TICKERS="$(node -e '
+    const fs = require("fs");
+    const lines = fs.readFileSync(process.argv[1], "utf8").split("\n");
+    const start = lines.findIndex(l => l === "[");
+    JSON.parse(lines.slice(start < 0 ? 0 : start).join("\n"))
+      .filter(d => d.isPosition === true || d.isWatchlist === false)
+      .forEach(d => console.log(d.ticker));
+  ' "$RUN_DIR/data-dump.json")"
+  while IFS= read -r TICKER; do
+    [ -z "$TICKER" ] && continue
+    RUN_BEAR=0
+    if [ -f "$RUN_DIR/$TICKER-buffett-value.md" ] && grep -Eq '^VERDICT:[[:space:]]*BUY[[:space:]]*\|' "$RUN_DIR/$TICKER-buffett-value.md"; then
+      RUN_BEAR=1
+    elif echo "$HELD_TICKERS" | grep -qx "$TICKER"; then
+      RUN_BEAR=1
+    fi
+    [ "$RUN_BEAR" -eq 1 ] || continue
+    echo "Analyzing $TICKER (buffett-bear)..."
+    OUT="$RUN_DIR/$TICKER-buffett-bear.md"
+    ERR="$RUN_DIR/$TICKER-buffett-bear.log"
+    for ATTEMPT in 1 2; do
+      rc=0
+      RL_ERR_FILE="$ERR" rl_step "run-skill:buffett-bear" "$TICKER" \
+        node dist/cli.js run-skill financial buffett-bear "$TICKER" --gated --out "$OUT.tmp" 2> "$ERR" || rc=$?
+      [ "$rc" -ne 5 ] && break
+    done
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then mv "$OUT.tmp" "$OUT"; else rm -f "$OUT.tmp" "$OUT"; fi
+  done <<< "$TICKERS"
+fi
+
 # Step 3: build the signals array from each write-up's VERDICT line (deterministic, no model call).
 # A write-up without a valid verdict is reported as an error but doesn't block the valid ones.
 BUILD_FLAGS=""

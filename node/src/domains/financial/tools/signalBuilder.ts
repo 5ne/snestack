@@ -23,7 +23,7 @@ export interface BuildResult {
 }
 
 /** The strategy prefixes buildSignalsFromDir bakes into `reasoning` (see SKILL_PREFIX below). */
-const KNOWN_PREFIXES = ["[Long-term]", "[Swing]", "[Buffett]"];
+const KNOWN_PREFIXES = ["[Long-term]", "[Swing]", "[Buffett-Bear]", "[Buffett]"];
 
 /**
  * Drops any signal whose recommendation matches the last one recorded in `signals` for
@@ -59,8 +59,9 @@ const SKILL_PREFIX: Record<string, string> = {
   "long-term-quality": "[Long-term]",
   "swing-trading-large-cap": "[Swing]",
   "buffett-value": "[Buffett]",
+  "buffett-bear": "[Buffett-Bear]",
 };
-const FILE_RE = /^([A-Za-z0-9.\-]+?)-(long-term-quality|swing-trading-large-cap|buffett-value)\.md$/;
+const FILE_RE = /^([A-Za-z0-9.\-]+?)-(long-term-quality|swing-trading-large-cap|buffett-value|buffett-bear)\.md$/;
 
 export interface EvaluatedVerdict {
   ticker: string;
@@ -157,7 +158,7 @@ export function buildSignalsFromDir(dir: string, opts?: { brainRoot?: string }):
     }
     const missingThesis =
       checkBrain &&
-      (skill === "long-term-quality" || skill === "buffett-value") &&
+      (skill === "long-term-quality" || skill === "buffett-value" || skill === "buffett-bear") &&
       !inspectTickerThesis(opts!.brainRoot!, upperTicker).hasThesis;
     const reasoning = missingThesis
       ? `${SKILL_PREFIX[skill]} ${NO_THESIS_TAG} ${verdict.reasoning} — Buffett research needed: ${buffettResearchBrief(upperTicker)}.`
