@@ -57,3 +57,15 @@ Read deterministically at runtime by `data-dump` and `contextTools["data-quality
 - `morningstarMaxReportAgeDays: 90` — flag Morningstar `as_of_date` older than 90 days as a stale PDF report.
 - `costBasisMinPriceRatio: 0.1` — flag held position `price / cost_basis` below 0.1x (or `cost_basis <= 0`) as a likely split or entry anomaly.
 - `costBasisMaxPriceRatio: 20` — flag held position `price / cost_basis` above 20x as a likely split or entry anomaly to verify.
+
+## Compounder & forensic tolerances (draft — tune these)
+
+Read deterministically at runtime by `compounderMetrics.ts`, `buffett-bear.md`, `buffett-value.md`, and `calibration-review.sh` so multi-year ROIC compounding, accounting cash-conversion forensics, and Tetlock Brier calibration sample gates stay owner-tunable in one place:
+
+- `minCompounderRoic: 0.15` — 15% ROIC benchmark for durable economic moats (Koller *Valuation* / Greenblatt *Little Book That Beats the Market*).
+- `minCompounderFcfMargin: 0.12` — 12% FCF margin floor for asset-light compounders.
+- `maxDebtToFcfYears: 4` — long-term debt should be payable within 4 years of trailing FCF (`debt_to_equity` / cash-generation safety check).
+- `earningsVsFcfDivergencePctPoints: 15` — flag accounting quality warning when `earnings_growth` exceeds `fcf` / cash-margin trajectory by more than 15 percentage points (O'Glove *Quality of Earnings* / Schilit *Financial Shenanigans*).
+- `grossMarginDropWarnPctPoints: 3` — flag potential moat or pricing-power erosion when annual gross margin drops more than 3 percentage points below its 3–5yr median (Greenwald *Competition Demystified*).
+- `calibrationMinTotalOutcomes: 12` — minimum matured `[Buffett]` outcomes (across `>= 4` distinct tickers) before `calibration-review.sh` may propose a global rubric or threshold edit.
+- `calibrationMinBucketOutcomes: 5` — minimum matured outcomes within a single confidence bucket or `uncertainty` tier (paired with Brier score `> 0.22` or overconfidence gap `> 0.15`) before proposing a bucket-scoped calibration edit.

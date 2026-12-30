@@ -45,3 +45,11 @@ All numeric thresholds live in `references/quality-bar.md` under `## Buffett val
   - Interrupt long-term compounding (`TRIM` / `SELL`) only when:
     1. **Thesis or moat break:** durable competitive advantage is eroding, multi-quarter owner-earnings/revenue decline is structural rather than cyclical, or `capitalAllocation` has turned destructive.
     2. **Extreme valuation detachment:** market price discounts so many years of flawless execution (well past `quality-bar`'s extreme-premium guardrail) that prospective long-term owner returns are compressed even if the business performs well.
+
+## 5. Calibration & Expectations Discipline
+
+Grounded in Michael Mauboussin's ***Expectations Investing*** and Philip Tetlock's ***Superforecasting***:
+
+- **Confidence Is a Scored Probability, Not Rhetoric (`CALIBRATION`):** Treat `<confidence 0.00-1.00>` on every `VERDICT:` line as an explicit probability forecast scored over 90-day, 1-year, and 3-year fundamental outcomes via the Brier score (`(confidence - outcome)^2`). Consult `CALIBRATION` history (when present) for base rates and past overconfidence gaps (`avgConfidence - actualHitRate`) in the relevant confidence bucket and Morningstar `uncertainty` tier — if prior high-conviction calls have underperformed their stated probability, shift confidence down toward the empirical hit rate.
+- **Uncertainty & Forensic Confidence Ceilings:** Avoid overconfidence (`> 0.85`) whenever Morningstar `uncertainty` is `"High"` or `"Very High"`, whenever `DATA-QUALITY` surfaces unresolved cross-source metric conflicts or a stale Morningstar report, or whenever `COMPOUNDER-METRICS` flags cash-conversion divergence (`earnings_fcf_divergence`), ROIC erosion (`roic_erosion`), or gross-margin compression (`gross_margin_compression`).
+- **Priced-In Expectations & Falsifiable Checkpoints:** Before endorsing a `BUY`, check what multi-year growth and cash-margin trajectory Mr. Market's `priceToFairValue` and `fcfYield` already price in (Mauboussin), and name 1–2 concrete, time-bounded business KPI checkpoints (e.g., `fcf_margin`, `roic`, `economic_moat`) that would objectively confirm or falsify the compounding thesis over the next 1–3 years.
