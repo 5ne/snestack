@@ -562,13 +562,13 @@ describe("Db", () => {
       expect(sent.some((q) => /CREATE TABLE|ALTER TABLE|pg_advisory_lock/i.test(q))).toBe(false);
     });
 
-    it("serializes DDL behind pg_advisory_lock/unlock and double-checks schema after acquiring lock", async () => {
+    it("serializes DDL behind transaction-scoped pg_advisory_xact_lock and double-checks schema", async () => {
       const sent: string[] = [];
       let locked = false;
       const pool = {
         query: jest.fn(async (text: string) => {
           sent.push(text);
-          if (text.includes("pg_advisory_lock")) {
+          if (text.includes("pg_advisory_xact_lock")) {
             locked = true;
             return { rows: [], rowCount: 0 };
           }
@@ -582,10 +582,36 @@ describe("Db", () => {
       };
 
       await Db.open(undefined, { pool, enableRls: true });
-      expect(sent.some((q) => q.includes("pg_advisory_lock"))).toBe(true);
-      expect(sent.some((q) => q.includes("pg_advisory_unlock"))).toBe(true);
+      expect(sent).toContain("BEGIN");
+      expect(sent.some((q) => q.includes("pg_advisory_xact_lock"))).toBe(true);
+      expect(sent).toContain("COMMIT");
       // Because the double-check saw the schema was already migrated, no DDL ran.
       expect(sent.some((q) => /CREATE TABLE|ALTER TABLE/i.test(q))).toBe(false);
+    });
+
+    it("single-flights concurrent in-process Db.open calls for the same connectionString", async () => {
+      Db._resetSchemaInitCache();
+      let ddlRuns = 0;
+      const makePool = () => ({
+        query: jest.fn(async (text: string) => {
+          if (text.includes("CREATE TABLE")) {
+            ddlRuns++;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        end: jest.fn().mockResolvedValue(undefined),
+      });
+
+      const url = "postgres://test-single-flight/db";
+      await Promise.all([
+        Db.open(url, { pool: makePool(), enableRls: false }),
+        Db.open(url, { pool: makePool(), enableRls: false }),
+        Db.open(url, { pool: makePool(), enableRls: false }),
+        Db.open(url, { pool: makePool(), enableRls: false }),
+      ]);
+      expect(ddlRuns).toBe(1);
+      Db._resetSchemaInitCache();
     });
 
     it("retries transient Postgres [40P01] deadlock errors on open and succeeds", async () => {

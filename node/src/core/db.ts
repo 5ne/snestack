@@ -338,6 +338,13 @@ const TABLES = [
  * instead of the caller silently reading nothing.
  */
 export class Db {
+  private static readonly schemaInitByUrl = new Map<string, Promise<void>>();
+
+  /** Reset in-process schema-init cache (tests only). */
+  static _resetSchemaInitCache(): void {
+    Db.schemaInitByUrl.clear();
+  }
+
   private constructor(private pool: PgPoolLike) {}
 
   static async open(connectionString: string | undefined, opts: DbOpenOptions = {}): Promise<Db> {
@@ -373,7 +380,9 @@ export class Db {
     for (let attempt = 0; ; attempt++) {
       try {
         await pool.query("SELECT 1");
-        if (!(await Db.isSchemaUpToDate(pool, enableRls))) {
+        if (connectionString) {
+          await Db.ensureSchemaSingleFlight(connectionString, pool, enableRls);
+        } else if (!(await Db.isSchemaUpToDate(pool, enableRls))) {
           await Db.ensureSchema(pool, enableRls);
         }
         return db;
@@ -386,6 +395,34 @@ export class Db {
         throw new DatabaseError(`Failed to open database (is Supabase reachable? see node/README.md): ${scrub(e)}`);
       }
     }
+  }
+
+  /**
+   * Single-flight schema initialization per `connectionString` inside a Node
+   * process. `run-skill` resolves 4–5 DB-backed contextTools via `Promise.all`;
+   * sharing one in-flight/completed promise prevents intra-process DDL races
+   * and eliminates redundant catalog/DDL round-trips. Cleared on error so a
+   * transient failure does not poison subsequent opens.
+   */
+  private static ensureSchemaSingleFlight(
+    connectionString: string,
+    pool: PgPoolLike,
+    enableRls: boolean
+  ): Promise<void> {
+    const existing = Db.schemaInitByUrl.get(connectionString);
+    if (existing) return existing;
+
+    const initPromise = (async () => {
+      if (!(await Db.isSchemaUpToDate(pool, enableRls))) {
+        await Db.ensureSchema(pool, enableRls);
+      }
+    })().catch((err) => {
+      Db.schemaInitByUrl.delete(connectionString);
+      throw err;
+    });
+
+    Db.schemaInitByUrl.set(connectionString, initPromise);
+    return initPromise;
   }
 
   /**
@@ -424,36 +461,41 @@ export class Db {
   }
 
   /**
-   * Run idempotent schema DDL + RLS, serialized behind a Postgres advisory lock
-   * on real connections so concurrent cold-starts or migrations cannot deadlock
-   * on `ALTER TABLE fundamentals` / `pg_class`.
+   * Run idempotent schema DDL + RLS, serialized behind a transaction-scoped
+   * Postgres advisory lock (`pg_advisory_xact_lock` inside `BEGIN ... COMMIT`)
+   * on real connections so concurrent processes cannot deadlock and locks never
+   * leak on transaction-mode poolers (PgBouncer / Supavisor).
    */
   private static async ensureSchema(pool: PgPoolLike, enableRls: boolean): Promise<void> {
-    let locked = false;
-    if (enableRls) {
-      try {
-        await pool.query(`SELECT pg_advisory_lock(${SCHEMA_ADVISORY_LOCK_KEY})`);
-        locked = true;
-      } catch (e) {
-        // pg-mem or restricted mocks don't implement pg_advisory_lock (42883); proceed without it.
-        const code = (e as { code?: unknown })?.code;
-        if (code !== "42883") throw e;
-      }
+    if (!enableRls) {
+      await pool.query(SCHEMA);
+      return;
     }
 
+    let inTx = false;
     try {
-      // Double-check after acquiring the advisory lock in case a racing session just migrated.
-      if (locked && (await Db.isSchemaUpToDate(pool, enableRls))) {
-        return;
-      }
-      await pool.query(SCHEMA);
-      if (enableRls) {
+      await pool.query("BEGIN");
+      inTx = true;
+      await pool.query(`SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_KEY})`);
+      // Double-check after acquiring the advisory lock in case a racing process just migrated.
+      if (!(await Db.isSchemaUpToDate(pool, enableRls))) {
+        await pool.query(SCHEMA);
         for (const t of TABLES) await pool.query(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);
       }
-    } finally {
-      if (locked) {
-        await pool.query(`SELECT pg_advisory_unlock(${SCHEMA_ADVISORY_LOCK_KEY})`).catch(() => undefined);
+      await pool.query("COMMIT");
+      inTx = false;
+    } catch (e) {
+      if (inTx) {
+        await pool.query("ROLLBACK").catch(() => undefined);
       }
+      // pg-mem or restricted mocks don't implement pg_advisory_xact_lock (42883); fall back cleanly.
+      const code = (e as { code?: unknown })?.code;
+      if (code === "42883") {
+        await pool.query(SCHEMA);
+        for (const t of TABLES) await pool.query(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);
+        return;
+      }
+      throw e;
     }
   }
 
