@@ -524,7 +524,7 @@ describe("Db", () => {
       };
       const db = await Db.open(undefined, { pool, enableRls: false, retryDelaysMs: [1, 1] });
       expect(db).toBeInstanceOf(Db);
-      expect(calls).toBe(4); // 2 failed SELECT 1 + 1 succeeded SELECT 1 + 1 SCHEMA
+      expect(calls).toBe(5); // 2 failed SELECT 1 + 1 succeeded SELECT 1 + 1 schema check + 1 SCHEMA
       expect(pool.end).not.toHaveBeenCalled();
     });
 
@@ -542,6 +542,73 @@ describe("Db", () => {
       expect(err.message).toContain("EMAXCONNSESSION");
       expect(pool.query).toHaveBeenCalledTimes(3);
       expect(pool.end).toHaveBeenCalledTimes(1);
+    });
+
+    it("skips DDL (SCHEMA and RLS) when information_schema and pg_class report schema is already up to date", async () => {
+      const sent: string[] = [];
+      const pool = {
+        query: jest.fn(async (text: string) => {
+          sent.push(text);
+          if (text.includes("information_schema.tables")) return { rows: [{ cnt: 9 }], rowCount: 1 };
+          if (text.includes("information_schema.columns")) return { rows: [{ cnt: 7 }], rowCount: 1 };
+          if (text.includes("pg_catalog.pg_class")) return { rows: [{ cnt: 9 }], rowCount: 1 };
+          return { rows: [], rowCount: 0 };
+        }),
+        end: jest.fn().mockResolvedValue(undefined),
+      };
+
+      const opened = await Db.open(undefined, { pool, enableRls: true });
+      expect(opened).toBeInstanceOf(Db);
+      expect(sent.some((q) => /CREATE TABLE|ALTER TABLE|pg_advisory_lock/i.test(q))).toBe(false);
+    });
+
+    it("serializes DDL behind pg_advisory_lock/unlock and double-checks schema after acquiring lock", async () => {
+      const sent: string[] = [];
+      let locked = false;
+      const pool = {
+        query: jest.fn(async (text: string) => {
+          sent.push(text);
+          if (text.includes("pg_advisory_lock")) {
+            locked = true;
+            return { rows: [], rowCount: 0 };
+          }
+          // Simulate a racing process finishing migration before we acquired the advisory lock
+          if (locked && text.includes("information_schema.tables")) return { rows: [{ cnt: 9 }], rowCount: 1 };
+          if (locked && text.includes("information_schema.columns")) return { rows: [{ cnt: 7 }], rowCount: 1 };
+          if (locked && text.includes("pg_catalog.pg_class")) return { rows: [{ cnt: 9 }], rowCount: 1 };
+          return { rows: [{ cnt: 0 }], rowCount: 1 };
+        }),
+        end: jest.fn().mockResolvedValue(undefined),
+      };
+
+      await Db.open(undefined, { pool, enableRls: true });
+      expect(sent.some((q) => q.includes("pg_advisory_lock"))).toBe(true);
+      expect(sent.some((q) => q.includes("pg_advisory_unlock"))).toBe(true);
+      // Because the double-check saw the schema was already migrated, no DDL ran.
+      expect(sent.some((q) => /CREATE TABLE|ALTER TABLE/i.test(q))).toBe(false);
+    });
+
+    it("retries transient Postgres [40P01] deadlock errors on open and succeeds", async () => {
+      let ddlAttempts = 0;
+      const pool = {
+        query: jest.fn(async (text: string) => {
+          if (text.includes("CREATE TABLE")) {
+            ddlAttempts++;
+            if (ddlAttempts <= 2) {
+              const err = new Error("deadlock detected") as Error & { code?: string };
+              err.code = "40P01";
+              throw err;
+            }
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        end: jest.fn().mockResolvedValue(undefined),
+      };
+
+      const opened = await Db.open(undefined, { pool, enableRls: false, retryDelaysMs: [1, 1] });
+      expect(opened).toBeInstanceOf(Db);
+      expect(ddlAttempts).toBe(3);
+      expect(pool.end).not.toHaveBeenCalled();
     });
   });
 

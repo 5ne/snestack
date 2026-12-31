@@ -143,12 +143,34 @@ export interface DbOpenOptions {
 }
 
 const DEFAULT_OPEN_RETRY_DELAYS_MS = [250, 500, 1000];
+const SCHEMA_ADVISORY_LOCK_KEY = 783194201;
+
+const FUNDAMENTALS_MIGRATION_COLUMNS = [
+  "roic",
+  "roe",
+  "gross_margin",
+  "operating_margin",
+  "revenue_growth_5y",
+  "eps_growth_5y",
+  "multi_year_json",
+];
 
 function isMaxSessionError(e: unknown): boolean {
   const code = (e as { code?: unknown })?.code;
   if (code === "EMAXCONNSESSION") return true;
   const msg = e instanceof Error ? e.message : String(e);
   return msg.includes("EMAXCONNSESSION") || msg.includes("max clients reached in session mode");
+}
+
+function isDeadlockError(e: unknown): boolean {
+  const code = (e as { code?: unknown })?.code;
+  if (code === "40P01") return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.includes("[40P01]") || msg.toLowerCase().includes("deadlock detected");
+}
+
+function isTransientOpenError(e: unknown): boolean {
+  return isMaxSessionError(e) || isDeadlockError(e);
 }
 
 /** SQLSTATE class 22 (data exception) / 23 (integrity constraint) — the write was rejected, the db is fine. */
@@ -347,21 +369,90 @@ export class Db {
     }
     const db = new Db(pool);
     const retryDelays = opts.retryDelaysMs ?? DEFAULT_OPEN_RETRY_DELAYS_MS;
+    const enableRls = opts.enableRls ?? !opts.pool;
     for (let attempt = 0; ; attempt++) {
       try {
         await pool.query("SELECT 1");
-        await pool.query(SCHEMA);
-        if (opts.enableRls ?? !opts.pool) {
-          for (const t of TABLES) await pool.query(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);
+        if (!(await Db.isSchemaUpToDate(pool, enableRls))) {
+          await Db.ensureSchema(pool, enableRls);
         }
         return db;
       } catch (e) {
-        if (isMaxSessionError(e) && attempt < retryDelays.length) {
+        if (isTransientOpenError(e) && attempt < retryDelays.length) {
           await new Promise((r) => setTimeout(r, retryDelays[attempt]));
           continue;
         }
         await pool.end().catch(() => undefined);
         throw new DatabaseError(`Failed to open database (is Supabase reachable? see node/README.md): ${scrub(e)}`);
+      }
+    }
+  }
+
+  /**
+   * Read-only catalog check so already-migrated databases skip all DDL
+   * (`CREATE TABLE` / `ALTER TABLE` / `ENABLE ROW LEVEL SECURITY`) and acquire
+   * zero table locks during concurrent `Db.open()` invocations.
+   */
+  private static async isSchemaUpToDate(pool: PgPoolLike, checkRls: boolean): Promise<boolean> {
+    try {
+      const tableList = TABLES.map((t) => `'${t}'`).join(", ");
+      const tablesRes = await pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (${tableList})`
+      );
+      const tableCount = Number((tablesRes.rows[0] as { cnt?: unknown } | undefined)?.cnt ?? 0);
+      if (tableCount < TABLES.length) return false;
+
+      const colList = FUNDAMENTALS_MIGRATION_COLUMNS.map((c) => `'${c}'`).join(", ");
+      const colsRes = await pool.query(
+        `SELECT COUNT(*)::int AS cnt FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'fundamentals' AND column_name IN (${colList})`
+      );
+      const colCount = Number((colsRes.rows[0] as { cnt?: unknown } | undefined)?.cnt ?? 0);
+      if (colCount < FUNDAMENTALS_MIGRATION_COLUMNS.length) return false;
+
+      if (checkRls) {
+        const rlsRes = await pool.query(
+          `SELECT COUNT(*)::int AS cnt FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname IN (${tableList}) AND c.relrowsecurity = true`
+        );
+        const rlsCount = Number((rlsRes.rows[0] as { cnt?: unknown } | undefined)?.cnt ?? 0);
+        if (rlsCount < TABLES.length) return false;
+      }
+
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Run idempotent schema DDL + RLS, serialized behind a Postgres advisory lock
+   * on real connections so concurrent cold-starts or migrations cannot deadlock
+   * on `ALTER TABLE fundamentals` / `pg_class`.
+   */
+  private static async ensureSchema(pool: PgPoolLike, enableRls: boolean): Promise<void> {
+    let locked = false;
+    if (enableRls) {
+      try {
+        await pool.query(`SELECT pg_advisory_lock(${SCHEMA_ADVISORY_LOCK_KEY})`);
+        locked = true;
+      } catch (e) {
+        // pg-mem or restricted mocks don't implement pg_advisory_lock (42883); proceed without it.
+        const code = (e as { code?: unknown })?.code;
+        if (code !== "42883") throw e;
+      }
+    }
+
+    try {
+      // Double-check after acquiring the advisory lock in case a racing session just migrated.
+      if (locked && (await Db.isSchemaUpToDate(pool, enableRls))) {
+        return;
+      }
+      await pool.query(SCHEMA);
+      if (enableRls) {
+        for (const t of TABLES) await pool.query(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);
+      }
+    } finally {
+      if (locked) {
+        await pool.query(`SELECT pg_advisory_unlock(${SCHEMA_ADVISORY_LOCK_KEY})`).catch(() => undefined);
       }
     }
   }
