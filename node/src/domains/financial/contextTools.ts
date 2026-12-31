@@ -30,6 +30,60 @@ const MORNINGSTAR_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 export { isQuoteFresh };
 export { gateFacts } from "./gate";
 
+interface SharedDbLease {
+  promise: Promise<Db>;
+  refs: number;
+}
+
+const activeContextDbs = new Map<string, SharedDbLease>();
+
+/**
+ * Reference-counted `Db` lease for concurrent `contextTools` calls in the same
+ * tick (e.g. `runSkill`'s `Promise.all(requires.map(...))` across `quote`,
+ * `fundamentals`, `data-quality`, `compounder-metrics`, and `calibration`).
+ * Collapses 4–5 concurrent `pg.Pool` TLS connections down to a single shared
+ * `Db` connection per skill run and closes it once the last caller finishes.
+ */
+async function withSharedContextDb<T>(
+  connectionString: string | undefined,
+  fn: (db: Db) => Promise<T>
+): Promise<T> {
+  const key = connectionString ?? "";
+  let lease = activeContextDbs.get(key);
+  if (!lease) {
+    lease = {
+      promise: Db.open(connectionString),
+      refs: 1,
+    };
+    activeContextDbs.set(key, lease);
+  } else {
+    lease.refs++;
+  }
+
+  let db: Db;
+  try {
+    db = await lease.promise;
+  } catch (err) {
+    lease.refs--;
+    if (lease.refs <= 0 && activeContextDbs.get(key) === lease) {
+      activeContextDbs.delete(key);
+    }
+    throw err;
+  }
+
+  try {
+    return await fn(db);
+  } finally {
+    lease.refs--;
+    if (lease.refs <= 0) {
+      if (activeContextDbs.get(key) === lease) {
+        activeContextDbs.delete(key);
+      }
+      await db.close();
+    }
+  }
+}
+
 /**
  * The financial domain's contextTools map — what the skill frontmatter's
  * `requires: [quote, fundamentals, brain]` actually resolves to. core/ never
@@ -45,8 +99,7 @@ export const contextTools: ContextToolMap = {
   quote: async (subject) => {
     const ticker = subject.toUpperCase();
     const config = getConfig();
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       const latestQuote = await db.getLatestQuote(ticker);
       const quoteRow = latestQuote && isQuoteFresh(latestQuote.fetched_at) ? latestQuote : undefined;
       const latestFund = quoteRow ? await db.getLatestFundamentals(ticker, "finnhub") : undefined;
@@ -62,16 +115,13 @@ export const contextTools: ContextToolMap = {
       // earlier run-skill call today) already computed them, instead of
       // burning another Twelve Data request for the same numbers.
       return await new QuoteAgent(config.getFinnhubApiKey(), db).safeAnalyze(ticker);
-    } finally {
-      await db.close();
-    }
+    });
   },
 
   fundamentals: async (subject) => {
     const ticker = subject.toUpperCase();
     const config = getConfig();
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       const row = await db.getFundamentalsIfFresh(ticker, "morningstar", MORNINGSTAR_MAX_AGE_MS);
       if (row) return equityDataFromCache(row);
 
@@ -79,9 +129,7 @@ export const contextTools: ContextToolMap = {
         `Cache miss/stale for ${ticker} (fundamentals) — falling back to a live fetch. Is data-refresh running?`
       );
       return await new EquityAgent(undefined, undefined, db).safeAnalyze(ticker);
-    } finally {
-      await db.close();
-    }
+    });
   },
 
   brain: async (subject) => {
@@ -103,56 +151,44 @@ export const contextTools: ContextToolMap = {
       return evaluateThesisCoverage(brainRoot, explicitTickers);
     }
 
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       const tickers = await resolveTickerUniverse(db);
       return evaluateThesisCoverage(brainRoot, tickers);
-    } finally {
-      await db.close();
-    }
+    });
   },
 
   "data-quality": async (subject) => {
     const config = getConfig();
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       const trimmed = subject.trim();
       const isFullUniverse = trimmed === "" || trimmed === "*" || trimmed.toLowerCase() === "all";
       if (isFullUniverse) {
         return await loadUniverseDataQualityFromDb(db);
       }
       return await loadTickerDataQualityFromDb(db, trimmed);
-    } finally {
-      await db.close();
-    }
+    });
   },
 
   "compounder-metrics": async (subject) => {
     const config = getConfig();
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       const trimmed = subject.trim();
       const isFullUniverse = trimmed === "" || trimmed === "*" || trimmed.toLowerCase() === "all";
       if (isFullUniverse) {
         return await loadUniverseCompounderMetricsFromDb(db);
       }
       return await loadTickerCompounderMetricsFromDb(db, trimmed);
-    } finally {
-      await db.close();
-    }
+    });
   },
 
   calibration: async (subject) => {
     const config = getConfig();
-    const db = await Db.open(config.getDatabaseUrl());
-    try {
+    return withSharedContextDb(config.getDatabaseUrl(), async (db) => {
       return await loadCalibrationContextFromDb({
         db,
         subject,
         brainRoot: config.getBrainRoot(),
       });
-    } finally {
-      await db.close();
-    }
+    });
   },
 };
