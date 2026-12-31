@@ -425,5 +425,52 @@ describe("financial contextTools (cache-read behavior)", () => {
         },
       });
     });
+
+    it("shares a single Db.open connection across concurrent Promise.all contextTools calls (buffett-bear / buffett-value)", async () => {
+      const db = shared;
+      const today = new Date().toISOString().split("T")[0];
+      const nowIso = new Date().toISOString();
+      await db.addTicker("MSFT", "Microsoft", "PUBLIC");
+      await db.addPosition("MSFT", 10, 350, "2026-06-01");
+      await db.addQuote("MSFT", today, 420, 425, 415, 422, 1000, 52, 410, 400, nowIso);
+      await db.addFundamentals({
+        ...emptyFundamentalsFields,
+        ticker: "MSFT",
+        as_of_date: today,
+        source: "finnhub",
+        pe_ratio: 31,
+        roic: 0.28,
+        fetched_at: nowIso,
+      });
+      await db.addFundamentals({
+        ...emptyFundamentalsFields,
+        ticker: "MSFT",
+        as_of_date: today,
+        source: "morningstar",
+        fair_value: 490,
+        economic_moat: "Wide",
+        fetched_at: nowIso,
+      });
+
+      const openSpy = jest.spyOn(Db, "open");
+      openSpy.mockClear();
+
+      const [q, f, dq, cm, cal] = await Promise.all([
+        contextTools.quote("MSFT"),
+        contextTools.fundamentals("MSFT"),
+        contextTools["data-quality"]("MSFT"),
+        contextTools["compounder-metrics"]("MSFT"),
+        contextTools.calibration("MSFT"),
+      ]);
+
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      expect(QuoteAgent).not.toHaveBeenCalled();
+      expect(EquityAgent).not.toHaveBeenCalled();
+      expect(q).toMatchObject({ ticker: "MSFT", price: 422 });
+      expect(f).toMatchObject({ ticker: "MSFT", fairValue: 490 });
+      expect(dq).toMatchObject({ ticker: "MSFT" });
+      expect(cm).toMatchObject({ ticker: "MSFT", roicLatest: 0.28 });
+      expect(cal).toMatchObject({ ticker: "MSFT" });
+    });
   });
 });
